@@ -54,7 +54,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     private var clipboardChangeCount: Int?
     private var networkObserver: ObservationToken?
     private var sessionObserver: ObservationToken?
-    private var defaultsObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var defaultsObserver: (any NSObjectProtocol)?
     private var lastClipboardAutoOpen: Bool = UserDefaults.standard.bool(forKey: "clipboardVideoAutoOpen")
 
     private var clipboardVideoAutoOpen: Bool {

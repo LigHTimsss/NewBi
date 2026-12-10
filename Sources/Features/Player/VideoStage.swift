@@ -416,8 +416,10 @@ struct StageMetrics {
 
     var anchorRect: CGRect {
         switch anchor {
-        case .card: card
-        case .capsule: capsule
+        case .card:
+            return card
+        case .capsule:
+            return capsule
         case .none:
             let w = size.width * 0.88, h = size.height * 0.88
             return CGRect(x: (size.width - w) / 2, y: (size.height - h) / 2 + 24, width: w, height: h)
