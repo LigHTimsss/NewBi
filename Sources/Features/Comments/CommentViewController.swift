@@ -329,7 +329,7 @@ final class CommentViewController: UIViewController, UICollectionViewDelegate, U
                 var snap = dataSource.snapshot()
                 if snap.itemIdentifiers.contains(targetItem) {
                     snap.reconfigureItems([targetItem])
-                    dataSource.apply(snap, animatingDifferences: false)
+                    await dataSource.apply(snap, animatingDifferences: false)
                 }
             } catch {
                 ToastCenter.shared.show(error.localizedDescription)
@@ -668,7 +668,7 @@ final class ReplyThreadViewController: UIViewController, UICollectionViewDelegat
                         var snap = self.dataSource.snapshot()
                         if snap.itemIdentifiers.contains(rpid) {
                             snap.reconfigureItems([rpid])
-                            self.dataSource.apply(snap, animatingDifferences: false)
+                            await self.dataSource.apply(snap, animatingDifferences: false)
                         }
                     }
                 },

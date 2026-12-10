@@ -25,13 +25,13 @@ enum RichTextEngine {
         init(_ value: CGFloat) { self.value = value }
     }
 
-    private static let templateCache: NSCache<NSString, TemplateBox> = {
+    nonisolated(unsafe) private static let templateCache: NSCache<NSString, TemplateBox> = {
         let cache = NSCache<NSString, TemplateBox>()
         cache.countLimit = 800
         return cache
     }()
 
-    private static let heightCache: NSCache<NSString, HeightBox> = {
+    nonisolated(unsafe) private static let heightCache: NSCache<NSString, HeightBox> = {
         let cache = NSCache<NSString, HeightBox>()
         cache.countLimit = 1200
         return cache

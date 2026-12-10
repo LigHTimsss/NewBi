@@ -716,7 +716,7 @@ extension FolderViewController: UICollectionViewDelegate, UICollectionViewDataSo
 @MainActor
 final class DownloadsViewController: UIViewController {
     private enum Tab: Int, CaseIterable { case cached, downloading }
-    private var tab: Tab = .cached
+    private var activeTab: Tab = .cached
     private var obsToken: ObservationToken?
 
     private let segmented = UISegmentedControl(items: ["已缓存", "缓存中"])
@@ -836,7 +836,7 @@ final class DownloadsViewController: UIViewController {
         segmented.setTitle(manager.cached.isEmpty ? "已缓存" : "已缓存 \(manager.cached.count)", forSegmentAt: 0)
         segmented.setTitle(manager.inProgress.isEmpty ? "缓存中" : "缓存中 \(manager.inProgress.count)", forSegmentAt: 1)
 
-        let items = tab == .cached ? manager.cached : manager.inProgress
+        let items = activeTab == .cached ? manager.cached : manager.inProgress
         recordMap.removeAll(keepingCapacity: true)
         var seen = Set<String>()
         var ids: [String] = []
@@ -860,7 +860,7 @@ final class DownloadsViewController: UIViewController {
     }
 
     @objc private func tabChanged() {
-        tab = segmented.selectedSegmentIndex == 0 ? .cached : .downloading
+        activeTab = segmented.selectedSegmentIndex == 0 ? .cached : .downloading
         render()
     }
 }

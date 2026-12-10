@@ -325,7 +325,7 @@ final class CompactVideoRowCell: UICollectionViewCell, VideoCoverCellProtocol {
         subtitleLabel.numberOfLines = 1
         contentView.addSubview(subtitleLabel)
 
-        metaLabel.font = .monospacedDigitSystemFont(ofSize: 11)
+        metaLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         metaLabel.textColor = Theme.uiSecondaryText
         metaLabel.numberOfLines = 1
         contentView.addSubview(metaLabel)

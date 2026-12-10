@@ -76,7 +76,8 @@ final class RootContainerViewController: UIViewController {
     }
 
     deinit {
-        SystemPlaybackVolume.shared.detach(volumeView)
+        let v = volumeView
+        Task { @MainActor in SystemPlaybackVolume.shared.detach(v) }
     }
 
     override func viewDidLayoutSubviews() {

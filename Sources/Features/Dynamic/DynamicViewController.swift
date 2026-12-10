@@ -320,7 +320,7 @@ final class DynamicViewController: UIViewController, UICollectionViewDelegate, U
                 let key = Item.dynamic(item.id)
                 if snap.itemIdentifiers.contains(key) {
                     snap.reconfigureItems([key])
-                    dataSource.apply(snap, animatingDifferences: false)
+                    await dataSource.apply(snap, animatingDifferences: false)
                 }
             } catch {
                 ToastCenter.shared.show(error.localizedDescription)
@@ -329,7 +329,8 @@ final class DynamicViewController: UIViewController, UICollectionViewDelegate, U
     }
 
     private func presentComments(for item: DynamicItem) {
-        guard let target = CommentTarget(item: item) else { return }
+        let target = CommentTarget(item: item)
+        guard target.oid > 0 else { return }
         let cModel = CommentModel(oid: target.oid, type: target.type)
         let vc = CommentViewController(model: cModel, linksToSpace: false, onClose: nil)
         vc.modalPresentationStyle = .pageSheet
@@ -357,8 +358,8 @@ final class DynamicViewController: UIViewController, UICollectionViewDelegate, U
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         guard let item = dataSource.itemIdentifier(for: indexPath) else { return }
         if case .up(let mid) = item {
-            if let roomID = LiveStatusCenter.shared.room(for: mid) {
-                AppRouter.shared.push(.live(roomID: roomID))
+            if let status = LiveStatusCenter.shared.room(for: mid), status.isLive {
+                AppRouter.shared.push(.live(roomID: status.roomID))
             } else {
                 AppRouter.shared.push(.space(mid: mid))
             }

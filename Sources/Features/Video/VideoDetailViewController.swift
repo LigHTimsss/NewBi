@@ -592,7 +592,9 @@ final class VideoInfoCollectionViewController: UIViewController, UICollectionVie
     }
 
     private func presentCoinSheet() {
-        let vc = NewBiHostingController(rootView: CoinSheet(model: model))
+        let vc = NewBiHostingController(rootView: CoinSheet(model: model) { msg in
+            ToastCenter.shared.show(msg)
+        })
         vc.modalPresentationStyle = .pageSheet
         if let sheet = vc.sheetPresentationController {
             sheet.detents = [.medium()]
@@ -602,8 +604,12 @@ final class VideoInfoCollectionViewController: UIViewController, UICollectionVie
     }
 
     private func presentFavoriteSheet() {
+        guard let mid = AppRouter.shared.session.mid else {
+            ToastCenter.shared.show("登录后才能收藏")
+            return
+        }
         guard let aid = model.detail?.aid else { return }
-        let vc = NewBiHostingController(rootView: FavoriteSheet(aid: aid) { [weak self] favoured in
+        let vc = NewBiHostingController(rootView: FavoriteSheet(aid: aid, mid: mid) { [weak self] favoured in
             self?.model.setFavoured(favoured)
         })
         vc.modalPresentationStyle = .pageSheet
@@ -687,7 +693,7 @@ private final class VideoDetailHeaderCell: UICollectionViewCell {
         titleLabel.numberOfLines = 0
         stack.addArrangedSubview(titleLabel)
 
-        statsLabel.font = .monospacedDigitSystemFont(ofSize: 12)
+        statsLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         statsLabel.textColor = Theme.uiSecondaryText
         stack.addArrangedSubview(statsLabel)
 
@@ -743,7 +749,7 @@ private final class VideoDetailHeaderCell: UICollectionViewCell {
         if let online = model.onlineText { parts.append("\(online)人在看") }
         statsLabel.text = parts.joined(separator: " · ")
 
-        let desc = model.detail?.desc?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let desc = (model.detail?.desc ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         descLabel.text = desc
         descLabel.isHidden = desc.isEmpty
 
