@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import ImageIO
 
 /// 解码好的图片的内存缓存，主线程可同步读：滚回来的卡片、舞台上的封面在第一帧就有图，不闪、不再淡入一次。
@@ -8,7 +9,6 @@ final class ImageMemory: @unchecked Sendable {
 
     private let exact = NSCache<NSURL, UIImage>()
     /// 同一张图（去掉尺寸后缀）最近解码过的任意尺寸：要的尺寸还在路上时先拿它顶上
-    /// （比如视频页的大封面先用卡片上那张小图，展开时画面不留白）
     private final class Preview {
         let image: UIImage
         let cropped: Bool
@@ -22,6 +22,14 @@ final class ImageMemory: @unchecked Sendable {
     init() {
         exact.totalCostLimit = 80 * 1024 * 1024
         anySize.totalCostLimit = 30 * 1024 * 1024
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            // 收到内存警告时优先清空二级预览缓存，减轻主缓存淘汰压力
+            self?.anySize.removeAllObjects()
+        }
     }
 
     func image(for url: URL) -> UIImage? {
@@ -54,10 +62,16 @@ final class ImageMemory: @unchecked Sendable {
     }
 }
 
+/// 预取请求方身份：按请求方引用计数取消，避免列表 A 取消列表 B 仍在等待的同 URL 图片
+struct PrefetchOwnerID: Hashable, Sendable {
+    let rawValue: UUID
+    init() { rawValue = UUID() }
+    static let anonymous = PrefetchOwnerID()
+}
+
 /// 轻量图片管线：URLCache 磁盘缓存 + 内存缓存（ImageMemory）+ ImageIO 下采样。
-/// 不用 AsyncImage（无缓存、按原图解码），也不引第三方库。
-/// - 同一地址同时只下载一次；显示中的请求离屏（.task 取消）且没有别人在等时取消下载
-/// - 预取排队、限并发，把连接留给正在显示的图；排队太长时丢掉最早的（用户已经滑过去了）
+/// - 同一地址同时只下载一次；显示中的请求离屏且没有别人在等时取消下载
+/// - 预取按请求方（PrefetchOwnerID）计数，支持 UICollectionViewDataSourcePrefetching 精准取消
 actor ImagePipeline {
     static let shared = ImagePipeline()
 
@@ -65,18 +79,25 @@ actor ImagePipeline {
         let task: Task<UIImage?, Never>
         /// 正在等它的显示请求数
         var consumers: Int
-        /// 预取发起的：显示请求都离开了也继续下完（滑回来时内存里就有）
-        var prefetched = false
+        /// 正在等待它的预取请求方集合
+        var prefetchOwners: Set<PrefetchOwnerID>
+        var isPrefetched: Bool { !prefetchOwners.isEmpty }
     }
 
-    private static let maxPrefetching = 3
-    private static let prefetchBacklog = 30
+    private struct QueuedPrefetch {
+        let url: URL
+        let maxPixel: CGFloat
+        var owners: Set<PrefetchOwnerID>
+    }
+
+    private static let maxPrefetching = 4
+    private static let prefetchBacklog = 48
 
     private let session: URLSession
     /// 图片的磁盘缓存（200 MB），「设置 → 清理存储空间」里显示和清理
     private let diskCache = URLCache(memoryCapacity: 0, diskCapacity: 200 * 1024 * 1024)
     private var inflight: [URL: Entry] = [:]
-    private var prefetchQueue: [(url: URL, maxPixel: CGFloat)] = []
+    private var prefetchQueue: [QueuedPrefetch] = []
     private var prefetching = 0
 
     init() {
@@ -101,13 +122,12 @@ actor ImagePipeline {
         if let cached = ImageMemory.shared.image(for: url) { return cached }
         let task: Task<UIImage?, Never>
         if var entry = inflight[url] {
-            // 加入已在进行的下载（可能是预取发起的：等待会把它的优先级抬上来）
             entry.consumers += 1
             inflight[url] = entry
             task = entry.task
         } else {
             task = load(url, maxPixel: maxPixel, priority: priority)
-            inflight[url] = Entry(task: task, consumers: 1)
+            inflight[url] = Entry(task: task, consumers: 1, prefetchOwners: [])
         }
         return await withTaskCancellationHandler {
             await task.value
@@ -116,11 +136,19 @@ actor ImagePipeline {
         }
     }
 
-    /// 预取：列表新一页到了就把封面下载、解码好，滑到时直接从内存出图
-    func prefetch(_ urls: [URL], maxPixel: CGFloat) {
-        for url in urls where ImageMemory.shared.image(for: url) == nil && inflight[url] == nil
-            && !prefetchQueue.contains(where: { $0.url == url }) {
-            prefetchQueue.append((url, maxPixel))
+    /// 预取：按请求方登记，列表新一页到达或 UICollectionViewDataSourcePrefetching 触发时调用
+    func prefetch(_ urls: [URL], maxPixel: CGFloat, owner: PrefetchOwnerID = .anonymous) {
+        for url in urls where ImageMemory.shared.image(for: url) == nil {
+            if var existing = inflight[url] {
+                existing.prefetchOwners.insert(owner)
+                inflight[url] = existing
+                continue
+            }
+            if let idx = prefetchQueue.firstIndex(where: { $0.url == url }) {
+                prefetchQueue[idx].owners.insert(owner)
+            } else {
+                prefetchQueue.append(QueuedPrefetch(url: url, maxPixel: maxPixel, owners: [owner]))
+            }
         }
         if prefetchQueue.count > Self.prefetchBacklog {
             prefetchQueue.removeFirst(prefetchQueue.count - Self.prefetchBacklog)
@@ -128,12 +156,63 @@ actor ImagePipeline {
         pumpPrefetch()
     }
 
+    /// 按请求方取消预取：仅当没有其他请求方且没有正在显示的 consumer 时才取消在途下载
+    func cancelPrefetch(_ urls: [URL], owner: PrefetchOwnerID) {
+        let targets = Set(urls)
+        guard !targets.isEmpty else { return }
+
+        // 1. 清理排队中的预取
+        var idx = prefetchQueue.count - 1
+        while idx >= 0 {
+            if targets.contains(prefetchQueue[idx].url) {
+                prefetchQueue[idx].owners.remove(owner)
+                if prefetchQueue[idx].owners.isEmpty {
+                    prefetchQueue.remove(at: idx)
+                }
+            }
+            idx -= 1
+        }
+
+        // 2. 释放进行中的预取引用
+        for url in targets {
+            guard var entry = inflight[url] else { continue }
+            entry.prefetchOwners.remove(owner)
+            if entry.consumers <= 0 && entry.prefetchOwners.isEmpty {
+                entry.task.cancel()
+                inflight[url] = nil
+            } else {
+                inflight[url] = entry
+            }
+        }
+    }
+
+    /// 页面销毁时释放该请求方的全部预取引用
+    func cancelAllPrefetches(owner: PrefetchOwnerID) {
+        var idx = prefetchQueue.count - 1
+        while idx >= 0 {
+            prefetchQueue[idx].owners.remove(owner)
+            if prefetchQueue[idx].owners.isEmpty {
+                prefetchQueue.remove(at: idx)
+            }
+            idx -= 1
+        }
+        for (url, var entry) in inflight {
+            guard entry.prefetchOwners.remove(owner) != nil else { continue }
+            if entry.consumers <= 0 && entry.prefetchOwners.isEmpty {
+                entry.task.cancel()
+                inflight[url] = nil
+            } else {
+                inflight[url] = entry
+            }
+        }
+    }
+
     private func pumpPrefetch() {
         while prefetching < Self.maxPrefetching, !prefetchQueue.isEmpty {
-            let (url, maxPixel) = prefetchQueue.removeFirst()
-            guard ImageMemory.shared.image(for: url) == nil, inflight[url] == nil else { continue }
-            let task = load(url, maxPixel: maxPixel, priority: .utility)
-            inflight[url] = Entry(task: task, consumers: 0, prefetched: true)
+            let next = prefetchQueue.removeFirst()
+            guard ImageMemory.shared.image(for: next.url) == nil, inflight[next.url] == nil else { continue }
+            let task = load(next.url, maxPixel: next.maxPixel, priority: .utility)
+            inflight[next.url] = Entry(task: task, consumers: 0, prefetchOwners: next.owners)
             prefetching += 1
             Task {
                 _ = await task.value
@@ -143,7 +222,7 @@ actor ImagePipeline {
     }
 
     private func prefetchFinished() {
-        prefetching -= 1
+        prefetching = max(0, prefetching - 1)
         pumpPrefetch()
     }
 
@@ -153,7 +232,6 @@ actor ImagePipeline {
         let task = Task.detached(priority: priority) { () -> UIImage? in
             let image: UIImage?
             if url.isFileURL {
-                // 离线缓存的封面：直接从文件下采样（地址里的 #宽x高 只是缓存键）
                 image = Self.downsample(file: URL(filePath: url.path), maxPixel: maxPixel)
             } else {
                 guard let (data, _) = try? await session.data(from: url), !Task.isCancelled else { return nil }
@@ -173,11 +251,11 @@ actor ImagePipeline {
         if inflight[url]?.task == task { inflight[url] = nil }
     }
 
-    /// 显示请求离屏：没人再等这张图（也不是预取）就取消下载
+    /// 显示请求离屏：没人再等这张图（也没有预取方持有）就取消下载
     private func leave(_ url: URL, _ task: Task<UIImage?, Never>) {
         guard var entry = inflight[url], entry.task == task else { return }
         entry.consumers -= 1
-        if entry.consumers <= 0, !entry.prefetched {
+        if entry.consumers <= 0, !entry.isPrefetched {
             task.cancel()
             inflight[url] = nil
         } else {
@@ -209,13 +287,10 @@ actor ImagePipeline {
     }
 }
 
-/// 远程图片，填满调用方给的 frame。`size` 是预估显示尺寸（pt），
-/// 用于向 B 站请求服务端裁剪图并按像素下采样。
-/// 内存里已经有这张图（同尺寸，或者先拿别的尺寸顶上）时第一帧就画出来，不走异步、不淡入
+/// SwiftUI 远程图片（供常规低频 SwiftUI 页面使用；高频列表请使用 UIKit 的 `RemoteImageView`）
 struct RemoteImage: View {
     let url: String?
     let size: CGSize
-    /// true 裁切铺满（列表封面）；false 完整显示（大图查看）
     var fill = true
     var cropOnServer = true
     var background: Color = Theme.card
@@ -251,7 +326,6 @@ struct RemoteImage: View {
             }
     }
 
-    /// 刚加载好的 → 内存里同尺寸的 → 内存里别的尺寸（先顶上）
     private func image(for request: URL?) -> UIImage? {
         if let loaded, loaded.url == request { return loaded.image }
         guard let request else { return nil }
@@ -261,21 +335,25 @@ struct RemoteImage: View {
     /// 实际请求的地址（服务端按像素裁好）：显示和预取用同一套规则，才能命中同一份缓存
     static func request(_ url: String?, size: CGSize, scale: CGFloat, fill: Bool = true) -> URL? {
         let pixel = CGSize(width: size.width * scale, height: size.height * scale)
-        // 本地文件（离线缓存的封面）：保留原路径，不拼图床的尺寸后缀；尺寸放进片段里，让不同尺寸各有缓存键
         if let url, url.hasPrefix("file:"), var components = URLComponents(string: url) {
             components.fragment = "\(Int(pixel.width))x\(Int(pixel.height))"
             return components.url
         }
-        // 完整显示时只限宽，不让服务端裁切
         return fill ? url?.biliResized(pixel) : url?.biliResized(width: pixel.width)
     }
 
     /// 预取一批封面（和显示时同样的尺寸）
-    static func prefetch(_ urls: [String], size: CGSize, scale: CGFloat) {
+    static func prefetch(_ urls: [String], size: CGSize, scale: CGFloat, owner: PrefetchOwnerID = .anonymous) {
         let requests = urls.compactMap { request($0, size: size, scale: scale) }
         guard !requests.isEmpty else { return }
         let maxPixel = max(size.width, size.height) * scale
-        Task { await ImagePipeline.shared.prefetch(requests, maxPixel: maxPixel) }
+        Task { await ImagePipeline.shared.prefetch(requests, maxPixel: maxPixel, owner: owner) }
+    }
+
+    static func cancelPrefetch(_ urls: [String], size: CGSize, scale: CGFloat, owner: PrefetchOwnerID) {
+        let requests = urls.compactMap { request($0, size: size, scale: scale) }
+        guard !requests.isEmpty else { return }
+        Task { await ImagePipeline.shared.cancelPrefetch(requests, owner: owner) }
     }
 }
 

@@ -123,7 +123,7 @@ struct SettingsView: View {
                 }
                 .tint(accent)
                 group {
-                    NavigationLink(value: Route.storage) {
+                    RouteLink(route: Route.storage) {
                         row("清理存储空间", value: nil).contentShape(.rect)
                     }
                     .foregroundStyle(.primary)

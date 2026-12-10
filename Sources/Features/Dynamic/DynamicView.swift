@@ -86,6 +86,12 @@ final class DynamicModel {
         load(reset: false)
     }
 
+    /// UIKit 列表提前触发翻页的显式入口（距离末尾 <= threshold 项时触发）
+    func loadMoreIfNeeded(remainingCount: Int, threshold: Int = 4) {
+        guard remainingCount <= threshold, !isLoading, hasMore else { return }
+        load(reset: false)
+    }
+
     private func load(reset: Bool) {
         if reset {
             loadTask?.cancel()
@@ -109,8 +115,8 @@ final class DynamicModel {
                 }
                 let feed = try await BiliClient.shared.get(endpoint, as: DynamicFeed.self)
                 guard !Task.isCancelled, epoch == self.epoch else { return }
-                let known = reset ? [] : Set(loadedItems.map(\.id))
-                let fresh = (feed.items ?? []).filter { !known.contains($0.id) }
+                var known = reset ? Set<String>() : Set(loadedItems.map(\.id))
+                let fresh = (feed.items ?? []).filter { known.insert($0.id).inserted }
                 loadedItems = reset ? fresh : loadedItems + fresh
                 // 整页重新拉到了：点赞状态以服务器为准
                 if reset, !hadPendingLikes, pendingLikes.isEmpty, likeRevision == self.likeRevision {

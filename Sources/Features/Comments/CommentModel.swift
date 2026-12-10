@@ -61,6 +61,12 @@ final class CommentModel {
         load(reset: false)
     }
 
+    /// 显式提前分页入口
+    func loadMoreIfNeeded(remainingCount: Int, threshold: Int = 4) {
+        guard remainingCount <= threshold, !replies.isEmpty else { return }
+        load(reset: false)
+    }
+
     private func load(reset: Bool) {
         if reset {
             loadTask?.cancel()
@@ -76,11 +82,16 @@ final class CommentModel {
                 let page = try await BiliClient.shared.get(.replies(oid: oid, type: type, mode: mode, offset: offset), as: ReplyPage.self)
                 guard !Task.isCancelled else { return }
                 if reset {
-                    loadedTop = page.topReplies ?? []
+                    var seenTop = Set<Int>()
+                    loadedTop = (page.topReplies ?? []).filter { seenTop.insert($0.id).inserted }
                     loadedReplies = []
                 }
-                let known = Set(loadedTop.map(\.id) + loadedReplies.map(\.id))
-                loadedReplies += (page.replies ?? []).filter { !known.contains($0.id) }
+                var known = Set(loadedTop.map(\.id) + loadedReplies.map(\.id))
+                var fresh: [Reply] = []
+                for r in page.replies ?? [] where known.insert(r.id).inserted {
+                    fresh.append(r)
+                }
+                loadedReplies += fresh
                 total = page.cursor.allCount ?? total
                 self.offset = page.cursor.paginationReply?.nextOffset ?? ""
                 isEnd = page.cursor.isEnd || self.offset.isEmpty
@@ -105,7 +116,6 @@ final class CommentModel {
         return reply.like + (override ? 1 : -1)
     }
 
-    /// 先改界面再请求，失败回滚
     func toggleLike(_ reply: Reply) async throws {
         guard pendingLikes.insert(reply.id).inserted else { throw BiliError.operationInProgress }
         defer { pendingLikes.remove(reply.id) }
@@ -124,10 +134,6 @@ final class CommentModel {
 
     // MARK: 发评论
 
-    /// - Parameters:
-    ///   - root: 楼层（回复楼中楼时为该楼主评论）
-    ///   - parent: 直接回复的那条
-    /// - Returns: 新评论；顶层评论会插到列表最前
     @discardableResult
     func send(_ text: String, root: Reply? = nil, parent: Reply? = nil) async throws -> Reply? {
         guard !isSending else { throw BiliError.operationInProgress }
@@ -142,7 +148,7 @@ final class CommentModel {
             form["parent"] = "\((parent ?? root).id)"
         }
         let result = try await client.post(.replyAdd, form: form, as: ReplyAddResult.self)
-        if root == nil, let reply = result.reply {
+        if root == nil, let reply = result.reply, !loadedReplies.contains(where: { $0.id == reply.id }) {
             loadedReplies.insert(reply, at: 0)
             total = (total ?? 0) + 1
         }
@@ -191,10 +197,13 @@ final class ReplyThreadModel {
         do {
             let result = try await BiliClient.shared.get(.subReplies(oid: oid, type: type, root: root.id, page: page), as: SubReplyPage.self)
             guard !Task.isCancelled, generation == self.generation else { return }
-            let known = Set(loadedReplies.map(\.id))
-            let fresh = (result.replies ?? []).filter { !known.contains($0.id) }
+            var known = Set(loadedReplies.map(\.id))
+            var fresh: [Reply] = []
+            for r in result.replies ?? [] where known.insert(r.id).inserted {
+                fresh.append(r)
+            }
             loadedReplies += fresh
-            total = fresh.isEmpty ? loadedReplies.count : result.page.count // 空页视为到底
+            total = fresh.isEmpty ? loadedReplies.count : result.page.count
             page += 1
             error = nil
         } catch {
@@ -204,6 +213,7 @@ final class ReplyThreadModel {
     }
 
     func append(_ reply: Reply) {
+        guard !loadedReplies.contains(where: { $0.id == reply.id }) else { return }
         loadedReplies.append(reply)
         total = (total ?? 0) + 1
     }

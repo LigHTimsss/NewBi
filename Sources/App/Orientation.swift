@@ -1,18 +1,6 @@
 import UIKit
 import OSLog
 
-/// App 默认只允许竖屏；进入全屏播放时临时放开横屏
-final class AppDelegate: NSObject, UIApplicationDelegate {
-    func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
-        Orientation.allowed
-    }
-
-    /// 离线缓存在后台下完后系统唤醒 App：交给下载管理器处理完事件再回调
-    func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String, completionHandler: @escaping () -> Void) {
-        DownloadManager.shared.backgroundCompletion = completionHandler
-    }
-}
-
 @MainActor
 enum Orientation {
     private(set) static var allowed: UIInterfaceOrientationMask = .portrait
@@ -20,9 +8,6 @@ enum Orientation {
     private static var revision = 0
     private static let logger = Logger(subsystem: "NewBi", category: "Orientation")
 
-    /// - Parameters:
-    ///   - mask: 允许的方向
-    ///   - preferred: 立即转到的方向（默认同 mask）
     static func lock(_ mask: UIInterfaceOrientationMask, preferred: UIInterfaceOrientationMask? = nil) {
         allowed = mask
         target = preferred ?? mask
@@ -35,7 +20,6 @@ enum Orientation {
 
     static func restore(in scene: UIWindowScene) {
         guard scene.activationState == .foregroundActive else { return }
-        // 允许两个横向时，保留已经生效的横向一侧。
         let current = scene.effectiveGeometry.interfaceOrientation
         let mask: UIInterfaceOrientationMask = current == .landscapeLeft ? .landscapeLeft : .landscapeRight
         let desired = allowed == .landscape && current.isLandscape ? mask : target
@@ -65,7 +49,6 @@ enum Orientation {
         }
     }
 
-    /// 设备方向 → 界面方向（两者左右相反）
     static func interfaceMask(for device: UIDeviceOrientation) -> UIInterfaceOrientationMask? {
         switch device {
         case .landscapeLeft: .landscapeRight

@@ -1,61 +1,104 @@
 import SwiftUI
 import UIKit
 
-/// 视频舞台：视频页不进导航栈，而是一层铺在整个 App 上的「舞台」，每一帧的形状、位置都由我们算。
-///
-/// 为什么不用系统的缩放转场：它的来源 id 在推入时就定死、找不到来源时直接退化成淡出，
-/// 「返回时收进迷你胶囊」「从胶囊展开」都没法保证连贯（之前就是视频直接消失、胶囊再冒出来）。
-/// 现在只有一个容器在卡片封面 ⇄ 整页 ⇄ 迷你胶囊之间插值：
-/// - `progress` 1 = 铺满的视频页，0 = 收在锚点（卡片封面 / 胶囊）；
-/// - 容器的矩形、圆角、背景（页面底色 ⇄ 玻璃）、页面内容和胶囊内容的透明度都是它的函数；
-/// - 画面是同一个播放器视图，从页面顶部的播放区连续移动到胶囊左边的小画面，不重建、不黑屏；
-/// - 侧滑 / 下拉时页面跟手缩小，松手后从手指的位置接着收进胶囊或卡片。
+/// 卡片转场目标身份描述符：
+/// 每次开、收和中断恢复时均实时核验来源 Cell 仍绑定同一 `bvid` 且位于窗口可见区域内，
+/// 彻底杜绝 Cell 被复用为其他视频后误落点或误隐藏。
+@MainActor
+final class TransitionSourceDescriptor {
+    let id = UUID()
+    let bvid: String
+    let cornerRadius: CGFloat
+    private let resolver: @MainActor () -> UIView?
+
+    init(bvid: String, cornerRadius: CGFloat = 12, resolver: @escaping @MainActor () -> UIView?) {
+        self.bvid = bvid
+        self.cornerRadius = cornerRadius
+        self.resolver = resolver
+    }
+
+    func resolveVisibleView(in container: UIView) -> (view: UIView, rect: CGRect)? {
+        guard let view = resolver(), view.window != nil, !view.isHidden || VideoStage.shared.isHidingSource(bvid: bvid, view: view) else {
+            return nil
+        }
+        let rect = view.convert(view.bounds, to: container)
+        guard rect.width > 1, rect.height > 1, container.bounds.intersects(rect) else { return nil }
+        return (view, rect)
+    }
+}
+
+/// 视频舞台核心状态机（120Hz UIKit + Core Animation 驱动）
 @MainActor
 @Observable
 final class VideoStage {
     static let shared = VideoStage()
 
-    /// 收起时落到哪里
     enum Anchor: Equatable {
-        /// 打开它的那张卡片的封面（暂停时返回）
         case card
-        /// 迷你胶囊（正在播放时返回、或从视频页进了别的页面）
         case capsule
-        /// 找不到卡片（已滑出屏幕、换过视频）：原地缩小淡出
         case none
     }
 
-    /// 跟手拖动时页面的缩放和位移
+    enum DragKind { case edge, down }
+    enum FullscreenMode { case portrait, landscape }
+
     struct Drag: Equatable {
         var scale: CGFloat = 1
         var offset: CGSize = .zero
         static let zero = Drag()
     }
 
-    enum DragKind { case edge, down }
-
     private(set) var model: VideoDetailModel?
     private(set) var progress: CGFloat = 0
     private(set) var anchor: Anchor = .none
     private(set) var drag = Drag.zero
-    /// 收起 / 展开的动画进行中（期间页面不接收触摸）
     private(set) var isAnimating = false
     private(set) var isClosing = false
-    /// 停在迷你胶囊
     private(set) var isMinimized = false
-    /// 卡片封面在屏幕上的位置和圆角（打开 / 收回时读一次）
     private(set) var cardFrame: CGRect = .zero
     private(set) var cardRadius: CGFloat = 12
-    /// 胶囊左右滑动关闭时的位移
     private(set) var miniShift: CGFloat = 0
-    /// 关闭胶囊时整体淡出
     private(set) var fade: CGFloat = 1
-    /// 被舞台盖住的卡片封面（展开中、收回卡片的途中隐藏，就像被「拿起来」了）
-    private(set) var hiddenSource: VideoSource?
-    /// 视频页横屏全屏时不能收起
-    enum FullscreenMode { case portrait, landscape }
     private(set) var fullscreenMode: FullscreenMode?
     var isFullscreen: Bool { fullscreenMode != nil }
+
+    @ObservationIgnored private var sourceDescriptor: TransitionSourceDescriptor?
+    @ObservationIgnored private weak var hiddenCoverView: UIView?
+    @ObservationIgnored private var hiddenBvid: String?
+    @ObservationIgnored private var history: [VideoCard] = []
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var dragKind: DragKind?
+    @ObservationIgnored private var miniAxis: Axis?
+    @ObservationIgnored weak var hostController: VideoStageViewController?
+    @ObservationIgnored var canvasSize = CGSize(width: 393, height: 852)
+
+    var showsMini: Bool { model != nil && anchor == .capsule }
+    var pageInteractive: Bool { model != nil && !isMinimized && !isAnimating }
+    var coversApp: Bool { model != nil && !isMinimized }
+    var canDragPage: Bool { pageInteractive && !isFullscreen }
+
+    private var miniEnabled: Bool { UserDefaults.standard.object(forKey: "miniPlayer") as? Bool ?? true }
+
+    func attach(_ controller: VideoStageViewController) {
+        self.hostController = controller
+    }
+
+    func updateCapsuleLift(isAtRoot: Bool) {
+        hostController?.updateCapsuleLift(isAtRoot: isAtRoot)
+    }
+
+    func isHidingSource(bvid: String, view: UIView) -> Bool {
+        hiddenBvid == bvid && hiddenCoverView === view
+    }
+
+    private func setHiddenSource(view: UIView?, bvid: String?) {
+        if let prev = hiddenCoverView, prev !== view {
+            prev.isHidden = false
+        }
+        hiddenCoverView = view
+        hiddenBvid = bvid
+        view?.isHidden = (view != nil)
+    }
 
     func setFullscreen(_ mode: FullscreenMode?, preferred: UIInterfaceOrientationMask? = nil) {
         fullscreenMode = mode
@@ -64,41 +107,22 @@ final class VideoStage {
         } else {
             Orientation.lock(.portrait)
         }
+        hostController?.syncFullscreenPresentation(mode: mode)
     }
-
-    @ObservationIgnored private var source: VideoSource?
-    /// 在视频页里点相关推荐：原地换视频，返回键先回到上一个
-    @ObservationIgnored private var history: [VideoCard] = []
-    @ObservationIgnored private var generation = 0
-    @ObservationIgnored private var dragKind: DragKind?
-    @ObservationIgnored private var miniAxis: Axis?
-    /// 舞台的尺寸（整屏），StageView 布局时写入
-    @ObservationIgnored var canvasSize = CGSize(width: 393, height: 852)
-
-    /// 页面底部要给迷你胶囊让位
-    var showsMini: Bool { model != nil && anchor == .capsule }
-    /// 视频页铺满、可以操作
-    var pageInteractive: Bool { model != nil && !isMinimized && !isAnimating }
-    /// 视频页盖住了下面的 App（无障碍、返回手势据此避让）
-    var coversApp: Bool { model != nil && !isMinimized }
-
-    private var miniEnabled: Bool { UserDefaults.standard.object(forKey: "miniPlayer") as? Bool ?? true }
 
     // MARK: 打开
 
-    /// 点视频卡片：从卡片封面展开成视频页。已经在视频页里（相关推荐）就原地换；点的是胶囊里的视频就展开胶囊
-    /// - Parameter pinsPart: 卡片上的 cid 是要播的那一 P（离线缓存列表）；否则 cid 只是默认分 P，续播记录优先
-    func open(_ card: VideoCard, from source: VideoSource?, pinsPart: Bool = false) {
+    func open(_ card: VideoCard, from source: TransitionSourceDescriptor? = nil, pinsPart: Bool = false) {
         if isClosing { tearDown() }
         PlayQueue.shared.claimOpen()
         let pinned = pinsPart ? card.cid : nil
+
         if let model, !isMinimized {
             if model.card.bvid != card.bvid || !model.show(part: pinned) {
                 swap(to: card, pinnedCid: pinned, remember: true)
             }
             return
         }
-        // 胶囊里就是这个视频（指定的分 P 正在播，或能原地切过去）：展开胶囊
         if let model, model.card.bvid == card.bvid, model.show(part: pinned) {
             expand()
             return
@@ -106,49 +130,59 @@ final class VideoStage {
         if model != nil { tearDown() }
 
         let created = VideoDetailModel(card: card, pinnedCid: pinned)
-        // 展开途中画面归舞台（跟着容器走），铺满后交给视频页
+        // 展开途中播放器归舞台宿主，铺满后交接给视频页宿主（严格单宿主）
         created.player.isMinimized = true
         Task { await created.loadIfNeeded() }
 
-        if let source, source.isVisible, onScreen(source.rect) {
-            self.source = source
-            cardFrame = source.rect
-            cardRadius = source.radius
+        if let source, let container = hostController?.view, let resolved = source.resolveVisibleView(in: container) {
+            sourceDescriptor = source
+            cardFrame = resolved.rect
+            cardRadius = source.cornerRadius
             anchor = .card
-            hiddenSource = source
+            setHiddenSource(view: resolved.view, bvid: card.bvid)
         } else {
-            self.source = nil
+            sourceDescriptor = nil
             anchor = .none
-            hiddenSource = nil
+            setHiddenSource(view: nil, bvid: nil)
         }
+
         history = []
         drag = .zero
         fade = 1
         miniShift = 0
         isMinimized = false
+        progress = 0
         model = created
         BackGesture.shared.isBlocked = true
-        // 隐藏时 progress 一直是 0，所以这里同一帧里改成 1 也会从 0 动画过去
-        animate(Motion.stageOpen) { progress = 1 } done: { [weak self] in self?.settleExpanded() }
+
+        hostController?.mountModel(created)
+        hostController?.applyLayoutImmediate()
+        runSpring(kind: .open, toProgress: 1) { [weak self] in
+            self?.settleExpanded()
+        }
     }
 
-    /// 从胶囊展开（点胶囊、上滑胶囊）
-    func expand() {
+    func expand(initialVelocity: CGVector = .zero) {
         guard let model, anchor == .capsule, isMinimized, !isAnimating, !isClosing, miniAxis == nil else { return }
         isMinimized = false
         model.player.isMinimized = true
         BackGesture.shared.isBlocked = true
-        animate(Motion.stageExpand) { progress = 1 } done: { [weak self] in self?.settleExpanded() }
+        hostController?.syncPlayerOwnership()
+        runSpring(kind: .expand, toProgress: 1, initialVelocity: initialVelocity) { [weak self] in
+            self?.settleExpanded()
+        }
     }
 
     private func settleExpanded() {
         drag = .zero
         model?.player.isMinimized = false
+        setHiddenSource(view: nil, bvid: nil)
+        hostController?.syncPlayerOwnership()
+        hostController?.applyLayoutImmediate()
     }
 
     // MARK: 收起
 
-    /// 视频页左上角返回：先回到上一个视频，否则收起
     func back() {
         if let previous = history.popLast() {
             swap(to: previous, remember: false)
@@ -157,66 +191,70 @@ final class VideoStage {
         }
     }
 
-    /// 收起视频页：正在播放 → 迷你胶囊；暂停 / 播完 → 打开它的卡片；卡片不在屏幕上 → 缩小淡出
-    func collapse(toCapsule force: Bool = false) {
+    func collapse(toCapsule force: Bool = false, initialVelocity: CGVector = .zero) {
         guard let model, !isMinimized, !isFullscreen else { return }
         let mini = force || (miniEnabled && model.player.isPlaying)
         if mini {
-            withAnimation(Motion.component) { anchor = .capsule }
-            hiddenSource = nil
-        } else if let source, source.isVisible, onScreen(source.rect) {
-            cardFrame = source.rect
-            cardRadius = source.radius
+            anchor = .capsule
+            setHiddenSource(view: nil, bvid: nil)
+        } else if let source = sourceDescriptor,
+                  let container = hostController?.view,
+                  let resolved = source.resolveVisibleView(in: container) {
+            cardFrame = resolved.rect
+            cardRadius = source.cornerRadius
             anchor = .card
-            hiddenSource = source
+            setHiddenSource(view: resolved.view, bvid: source.bvid)
         } else {
             anchor = .none
-            hiddenSource = nil
+            setHiddenSource(view: nil, bvid: nil)
         }
+
         dragKind = nil
         model.player.isMinimized = true
-        animate(Motion.stageClose) { progress = 0 } done: { [weak self] in
+        hostController?.syncPlayerOwnership()
+        runSpring(kind: .close, toProgress: 0, initialVelocity: initialVelocity) { [weak self] in
             guard let self else { return }
-            drag = .zero
+            self.drag = .zero
             if mini {
-                isMinimized = true
+                self.isMinimized = true
                 BackGesture.shared.isBlocked = false
+                self.hostController?.applyLayoutImmediate()
             } else {
-                tearDown()
+                self.tearDown()
             }
         }
     }
 
-    /// 视频页里点了 UP 主、评论头像等要进别的页面：先收进胶囊（不管在不在播），回来点胶囊就行
     func makeRoom() {
         guard model != nil, !isMinimized else { return }
         if isFullscreen { setFullscreen(nil) }
         collapse(toCapsule: true)
     }
 
-    /// 关掉胶囊：淡出后释放播放器
     func close(towards direction: CGFloat = 0) {
-        guard model != nil, !isClosing else { return }
+        guard let closingModel = model, !isClosing else { return }
         isClosing = true
         miniAxis = nil
-        animate(Motion.component) {
-            fade = 0
-            if direction != 0 { miniShift = direction * canvasSize.width * 0.6 }
-        } done: { [weak self] in self?.tearDown() }
+        generation += 1
+        let expectedGeneration = generation
+        let targetShift = direction != 0 ? direction * canvasSize.width * 0.6 : 0
+        hostController?.animateCloseCapsule(targetShift: targetShift) { [weak self] in
+            guard let self, self.generation == expectedGeneration, self.model === closingModel else { return }
+            self.tearDown()
+        }
     }
 
     private func tearDown() {
         guard let model else { return }
         model.player.pause()
-        // 先同步取好进度快照再收尾：停播、释放引擎 / 代理、交出锁屏
         model.flushProgress()
         model.close()
         generation += 1
         isAnimating = false
         isClosing = false
         self.model = nil
-        source = nil
-        hiddenSource = nil
+        sourceDescriptor = nil
+        setHiddenSource(view: nil, bvid: nil)
         history = []
         isMinimized = false
         anchor = .none
@@ -228,11 +266,11 @@ final class VideoStage {
         dragKind = nil
         miniAxis = nil
         BackGesture.shared.isBlocked = false
+        hostController?.unmountModel()
     }
 
     // MARK: 换视频
 
-    /// 连播：播完换到下一个（不记进返回历史）
     func advance(to card: VideoCard) {
         swap(to: card, remember: false)
     }
@@ -243,216 +281,183 @@ final class VideoStage {
         if remember { history.append(current.card) }
         current.player.pause()
         current.flushProgress()
-        // 画面归谁沿用旧播放器的状态：停在胶囊 / 展开途中由舞台显示，铺满时由视频页显示
-        // （胶囊里连播换到下一个时，新播放器默认交给隐藏着的页面，胶囊会只剩封面）
         let minimized = current.player.isMinimized
-        // 立即收尾：旧视频还在路上的取流回来也不会再自动播放；淡出途中旧页面盖回封面，不闪黑
         current.close()
+
         let next = VideoDetailModel(card: card, pinnedCid: pinnedCid)
         next.player.isMinimized = minimized
         Task { await next.loadIfNeeded() }
-        // 换过视频就不再落回最初那张卡片
-        source = nil
-        hiddenSource = nil
-        withAnimation(Motion.component) { model = next }
+        sourceDescriptor = nil
+        setHiddenSource(view: nil, bvid: nil)
+        model = next
+        hostController?.mountModel(next)
+        hostController?.syncPlayerOwnership()
+        hostController?.applyLayoutImmediate()
     }
 
-    // MARK: 跟手
+    // MARK: 跟手拖拽（零 SwiftUI 刷新，直接更新 CALayer）
 
-    var canDragPage: Bool { model != nil && !isMinimized && !isAnimating && !isFullscreen }
-
-    /// 左边缘右滑 / 在画面上下拉：页面跟手缩小
     func pageDragChanged(_ translation: CGSize, kind: DragKind) {
-        guard canDragPage || dragKind != nil, model != nil else { return }
-        if let dragKind, dragKind != kind { return }
-        if dragKind == nil {
-            dragKind = kind
-            generation += 1 // 打断还在回弹的上一次
-            isAnimating = false
-            // 拖动中画面留在页面里、跟着页面一起缩放（这时换走手指下的画面视图，UIKit 会取消这次触摸）；
-            // 松手收起时才交给舞台
-        }
-        let size = canvasSize
-        switch kind {
-        case .edge:
-            let f = min(max(translation.width / size.width, 0), 1)
-            drag = Drag(scale: 1 - 0.3 * f, offset: CGSize(width: max(translation.width, 0) * 0.55, height: translation.height * 0.25))
-        case .down:
-            let f = min(max(translation.height / size.height, 0), 1)
-            drag = Drag(scale: 1 - 0.45 * f, offset: CGSize(width: translation.width * 0.45, height: max(translation.height, 0) * 0.6))
-        }
+        guard canDragPage else { return }
+        dragKind = kind
+        let distance = kind == .edge ? max(0, translation.width) : max(0, translation.height)
+        let ratio = min(max(distance / max(canvasSize.width, 320), 0), 1)
+        drag = Drag(
+            scale: max(0.76, 1 - ratio * 0.24),
+            offset: CGSize(
+                width: kind == .edge ? distance * 0.65 : translation.width * 0.35,
+                height: kind == .down ? distance * 0.65 : translation.height * 0.25
+            )
+        )
+        hostController?.applyLayoutImmediate()
     }
 
     func pageDragEnded(_ translation: CGSize, velocity: CGSize, kind: DragKind) {
         guard dragKind == kind else { return }
         dragKind = nil
-        let commit = switch kind {
-        case .edge: (translation.width > canvasSize.width * 0.2 || velocity.width > 600) && velocity.width > -200
-        case .down: (translation.height > 100 || velocity.height > 700) && velocity.height > -200
-        }
-        if commit {
-            collapse()
+        let distance = kind == .edge ? translation.width : translation.height
+        let speed = kind == .edge ? velocity.width : velocity.height
+        if distance > 90 || speed > 500 {
+            let v = CGVector(dx: min(max(velocity.width / 800, -4), 4), dy: min(max(velocity.height / 800, -4), 4))
+            collapse(initialVelocity: v)
         } else {
-            bounceBack()
+            runSpring(kind: .restoreDrag, toProgress: 1) {}
         }
     }
 
-    /// 没拖到收起的距离：弹回铺满。和收起 / 展开不同，弹回途中页面照常接收触摸、可以被下一次拖动直接接住
-    /// （不置 isAnimating；新的拖动开始时世代加一，这次的完成回调就不再收尾）
-    private func bounceBack() {
-        generation += 1
-        let token = generation
-        withAnimation(Motion.component, completionCriteria: .logicallyComplete) {
-            drag = .zero
-        } completion: { [weak self] in
-            guard let self, generation == token else { return }
-            settleExpanded()
-        }
-    }
-
-    /// 胶囊：上滑跟手展开，左右滑关闭
     func miniDragChanged(_ translation: CGSize) {
-        guard isMinimized, !isAnimating else { return }
+        guard isMinimized, !isAnimating, !isClosing else { return }
         if miniAxis == nil {
-            guard max(abs(translation.width), abs(translation.height)) > 10 else { return }
-            miniAxis = abs(translation.width) > abs(translation.height) ? .horizontal : .vertical
+            miniAxis = abs(translation.height) > abs(translation.width) ? .vertical : .horizontal
         }
         if miniAxis == .horizontal {
             miniShift = translation.width
-        } else {
-            progress = min(max(-translation.height / (canvasSize.height * 0.6), 0), 1)
+            hostController?.applyLayoutImmediate()
+        } else if translation.height < 0 {
+            let p = min(max(-translation.height / max(canvasSize.height * 0.55, 240), 0), 0.75)
+            progress = p
+            hostController?.applyLayoutImmediate()
         }
     }
 
     func miniDragEnded(_ translation: CGSize, velocity: CGSize) {
-        guard isMinimized, !isAnimating, !isClosing, let axis = miniAxis else { return }
+        guard let axis = miniAxis else { return }
         miniAxis = nil
         if axis == .horizontal {
-            if abs(miniShift) > 110 || abs(velocity.width) > 800 {
-                close(towards: miniShift >= 0 ? 1 : -1)
+            if abs(translation.width) > 90 || abs(velocity.width) > 450 {
+                close(towards: translation.width >= 0 ? 1 : -1)
             } else {
-                animate(Motion.component) { miniShift = 0 } done: {}
+                miniShift = 0
+                hostController?.animateRestoreMiniShift()
             }
-        } else if progress > 0.2 || velocity.height < -500 {
-            expand()
         } else {
-            animate(Motion.component) { progress = 0 } done: {}
+            if -translation.height > 70 || -velocity.height > 400 {
+                isMinimized = false
+                model?.player.isMinimized = true
+                BackGesture.shared.isBlocked = true
+                hostController?.syncPlayerOwnership()
+                runSpring(kind: .expand, toProgress: 1) { [weak self] in self?.settleExpanded() }
+            } else {
+                runSpring(kind: .close, toProgress: 0) {}
+            }
         }
     }
 
-    // MARK: 其它
+    // MARK: 动画协调
 
-    private func onScreen(_ rect: CGRect) -> Bool {
-        rect.width > 1 && rect.height > 1 && rect.intersects(CGRect(origin: .zero, size: canvasSize).insetBy(dx: 0, dy: 30))
-    }
+    enum SpringKind { case open, expand, close, restoreDrag }
 
-    /// 同一时间只认最后一次动画的完成回调（被新的手势 / 动画打断的那次不再收尾）
-    private func animate(_ animation: Animation, _ changes: () -> Void, done: @escaping () -> Void) {
+    private func runSpring(kind: SpringKind, toProgress: CGFloat, initialVelocity: CGVector = .zero, done: @escaping @MainActor () -> Void) {
         generation += 1
         let token = generation
         isAnimating = true
-        withAnimation(animation, completionCriteria: .logicallyComplete, changes) { [weak self] in
-            guard let self, generation == token else { return }
-            isAnimating = false
+        hostController?.animateStage(
+            kind: kind,
+            toProgress: toProgress,
+            resetDrag: kind == .restoreDrag || toProgress == 1 || toProgress == 0,
+            initialVelocity: initialVelocity
+        ) { [weak self] in
+            guard let self, self.generation == token else { return }
+            self.progress = toProgress
+            if kind == .restoreDrag { self.drag = .zero }
+            self.isAnimating = false
             done()
         }
     }
 }
 
-// MARK: - 几何
+// MARK: - 舞台几何计算（纯数学）
 
-/// 舞台每一帧的几何：全部由 progress 和拖动量插值出来。
-/// 各图层各自做成 Animatable，SwiftUI 每帧只重算这几个小修饰器，不重算视频页本身
 struct StageMetrics {
+    static let capsuleHeight: CGFloat = 56
+    static let capsuleInset: CGFloat = 16
+
     var progress: CGFloat
     var scale: CGFloat
     var dx: CGFloat
     var dy: CGFloat
-    /// 胶囊底边离屏幕底边的距离（含安全区）
     var capsuleBottom: CGFloat
     var size: CGSize
-    var insets: EdgeInsets
+    var insets: UIEdgeInsets
     var anchor: VideoStage.Anchor
     var card: CGRect
     var cardRadius: CGFloat
 
-    static let capsuleHeight: CGFloat = 56
-    /// iPhone 15 Pro 起的屏幕圆角：收起途中页面四角和屏幕圆角对齐
-    static let screenRadius: CGFloat = 55
-
-    typealias AnimatableData = AnimatablePair<AnimatablePair<CGFloat, CGFloat>, AnimatablePair<AnimatablePair<CGFloat, CGFloat>, CGFloat>>
-
-    var animatableData: AnimatableData {
-        get { AnimatablePair(AnimatablePair(progress, scale), AnimatablePair(AnimatablePair(dx, dy), capsuleBottom)) }
-        set {
-            progress = newValue.first.first
-            scale = newValue.first.second
-            dx = newValue.second.first.first
-            dy = newValue.second.first.second
-            capsuleBottom = newValue.second.second
-        }
-    }
-
-    /// 铺满（带拖动缩放 / 位移）时页面的矩形
-    var pageRect: CGRect {
-        let w = size.width * scale, h = size.height * scale
-        return CGRect(x: (size.width - w) / 2 + dx, y: (size.height - h) / 2 + dy, width: w, height: h)
-    }
-
     var capsule: CGRect {
-        CGRect(x: 18, y: size.height - capsuleBottom - Self.capsuleHeight, width: size.width - 36, height: Self.capsuleHeight)
+        let w = max(size.width - Self.capsuleInset * 2, 1)
+        return CGRect(x: Self.capsuleInset, y: size.height - capsuleBottom - Self.capsuleHeight, width: w, height: Self.capsuleHeight)
     }
 
-    /// 胶囊左边的小画面（和 MiniControls 里留的位置一致）
-    var thumb: CGRect {
-        let c = capsule
-        return CGRect(x: c.minX + 8, y: c.midY - 18, width: 64, height: 36)
+    var pageRect: CGRect {
+        let w = size.width * scale
+        let h = size.height * scale
+        return CGRect(x: (size.width - w) / 2 + dx, y: (size.height - h) / 2 + dy, width: w, height: h)
     }
 
     var anchorRect: CGRect {
         switch anchor {
         case .card: card
         case .capsule: capsule
-        case .none: pageRect.insetBy(dx: pageRect.width * 0.06, dy: pageRect.height * 0.06)
+        case .none:
+            let w = size.width * 0.88, h = size.height * 0.88
+            return CGRect(x: (size.width - w) / 2, y: (size.height - h) / 2 + 24, width: w, height: h)
         }
     }
 
-    var anchorRadius: CGFloat {
-        switch anchor {
-        case .card: cardRadius
-        case .capsule: Self.capsuleHeight / 2
-        case .none: Self.screenRadius
-        }
-    }
-
-    /// 容器（页面 / 胶囊的外形）
     var rect: CGRect { lerp(anchorRect, pageRect, progress) }
 
-    var settled: Bool { progress >= 0.999 && abs(scale - 1) < 0.001 && abs(dx) < 0.5 && abs(dy) < 0.5 }
-
     var radius: CGFloat {
-        settled ? 0 : max(0, anchorRadius + (Self.screenRadius - anchorRadius) * progress)
+        let from: CGFloat = switch anchor {
+        case .card: cardRadius
+        case .capsule: Self.capsuleHeight / 2
+        case .none: 24
+        }
+        let dragRadius: CGFloat = scale < 0.999 ? 28 * (1 - scale) / 0.24 : 0
+        return max(0, from * (1 - progress) + dragRadius * progress)
     }
 
-    /// 页面内容按容器宽度等比缩放
-    var pageScale: CGFloat { max(rect.width / max(size.width, 1), 0.01) }
-
-    /// 视频页里播放区的位置（页面坐标，与 VideoDetailView 竖屏布局一致：安全区顶部、整宽 16:9）
-    var pageVideo: CGRect { CGRect(x: 0, y: insets.top, width: size.width, height: size.width * 9 / 16) }
-
-    private func placed(_ r: CGRect, in container: CGRect) -> CGRect {
-        let s = container.width / max(size.width, 1)
-        return CGRect(x: container.minX + r.minX * s, y: container.minY + r.minY * s, width: r.width * s, height: r.height * s)
+    var pageVideo: CGRect {
+        let w = size.width
+        return CGRect(x: 0, y: insets.top, width: w, height: floor(w * 9 / 16))
     }
 
-    /// 画面：锚点处（卡片封面 / 胶囊小画面）⇄ 页面顶部播放区
+    var thumbRect: CGRect {
+        CGRect(x: capsule.minX + 10, y: capsule.minY + (Self.capsuleHeight - 36) / 2, width: 64, height: 36)
+    }
+
     var video: CGRect {
+        let to = CGRect(
+            x: pageRect.minX + pageVideo.minX * scale,
+            y: pageRect.minY + pageVideo.minY * scale,
+            width: pageVideo.width * scale,
+            height: pageVideo.height * scale
+        )
         let from: CGRect = switch anchor {
         case .card: card
-        case .capsule: thumb
-        case .none: placed(pageVideo, in: anchorRect)
+        case .capsule: thumbRect
+        case .none: to
         }
-        return lerp(from, placed(pageVideo, in: pageRect), progress)
+        return lerp(from, to, progress)
     }
 
     var videoRadius: CGFloat {
@@ -464,14 +469,11 @@ struct StageMetrics {
         return max(0, from * (1 - progress))
     }
 
-    // 各层的权重：胶囊内容先退场，页面底色接上，页面内容最后出现（收起时反过来）
-    var pageWeight: Double { anchor == .capsule ? ramp(progress, 0.45, 0.95) : ramp(progress, 0.3, 0.9) }
-    var backgroundWeight: Double { anchor == .capsule ? ramp(progress, 0.1, 0.6) : ramp(progress, 0, 0.45) }
-    var glassWeight: Double { anchor == .capsule ? 1 - ramp(progress, 0.15, 0.6) : 0 }
-    var miniWeight: Double { anchor == .capsule ? 1 - ramp(progress, 0, 0.3) : 0 }
-    var scrimWeight: Double { ramp(progress, 0, 1) * (anchor == .capsule ? 0.6 : 1) }
-    /// 没有落点时整体淡出
-    var presence: Double { anchor == .none ? ramp(progress, 0, 0.5) : 1 }
+    var pageAlpha: CGFloat { anchor == .capsule ? ramp(progress, 0.45, 0.95) : ramp(progress, 0.3, 0.9) }
+    var solidBackdropAlpha: CGFloat { anchor == .capsule ? ramp(progress, 0.1, 0.6) : ramp(progress, 0, 0.45) }
+    var miniAlpha: CGFloat { anchor == .capsule ? 1 - ramp(progress, 0, 0.3) : 0 }
+    var scrimAlpha: CGFloat { ramp(progress, 0, 1) * (anchor == .capsule ? 0.18 : 0.28) }
+    var containerAlpha: CGFloat { anchor == .none ? ramp(progress, 0, 0.5) : 1 }
 
     private func lerp(_ a: CGRect, _ b: CGRect, _ t: CGFloat) -> CGRect {
         CGRect(
@@ -482,236 +484,372 @@ struct StageMetrics {
         )
     }
 
-    private func ramp(_ x: CGFloat, _ a: CGFloat, _ b: CGFloat) -> Double {
+    private func ramp(_ x: CGFloat, _ a: CGFloat, _ b: CGFloat) -> CGFloat {
         let t = min(max((x - a) / (b - a), 0), 1)
-        return Double(t * t * (3 - 2 * t))
+        return t * t * (3 - 2 * t)
     }
 }
 
-/// 圆角矩形裁切，位置和圆角每帧都在变
-private struct StageClip: Shape {
-    var rect: CGRect
-    var radius: CGFloat
+// MARK: - 120Hz UIKit 视频舞台控制器
 
-    func path(in _: CGRect) -> Path {
-        Path(roundedRect: rect, cornerRadius: radius, style: .continuous)
+/// 透明穿透根容器：仅在激活舞台/胶囊区域拦截触摸
+@MainActor
+final class StagePassThroughView: UIView {
+    var activeRectProvider: (() -> CGRect?)?
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard let rect = activeRectProvider?(), rect.contains(point) else { return nil }
+        return super.hitTest(point, with: event)
     }
 }
 
-/// 舞台的各个图层：只有这几个小修饰器每帧重算
-private struct StageLayer: ViewModifier, Animatable {
-    enum Role { case page, video, mini, clip }
+@MainActor
+final class VideoStageViewController: UIViewController, UIGestureRecognizerDelegate {
+    private let passThroughView = StagePassThroughView()
+    private let scrimView = UIView()
+    private let clipContainer = UIView()
+    /// 严格遵守 Apple 规范：UIVisualEffectView 及其祖先 alpha 恒为 1，通过实色遮罩覆盖与 isHidden 切换
+    private let backdropGlassView: UIVisualEffectView = {
+        let glass = UIGlassEffect()
+        glass.isInteractive = true
+        let v = UIVisualEffectView(effect: glass)
+        v.clipsToBounds = true
+        return v
+    }()
+    private let backdropSolidView = UIView()
+    private let pageSlotView = UIView()
+    private let videoSlotView = UIView()
+    private let stagePlayerHost = PlayerHostView()
+    private let stagePosterView = RemoteImageView()
+    private let miniBar = MiniPlayerBar()
 
-    let role: Role
-    var m: StageMetrics
+    private var detailVC: VideoDetailViewController?
+    private var fullscreenVC: FullscreenPlayerViewController?
+    private var activeAnimator: UIViewPropertyAnimator?
+    private var capsuleLift: CGFloat = 72
+    private var playerObserver: ObservationToken?
 
-    nonisolated var animatableData: StageMetrics.AnimatableData {
-        get { m.animatableData }
-        set { m.animatableData = newValue }
+    override func loadView() {
+        view = passThroughView
     }
 
-    func body(content: Content) -> some View {
-        switch role {
-        case .page:
-            let r = m.rect
-            content
-                .frame(width: m.size.width, height: m.size.height)
-                .scaleEffect(m.pageScale, anchor: .topLeading)
-                .offset(x: r.minX, y: r.minY)
-                .opacity(m.pageWeight)
-        case .video:
-            let v = m.video
-            content
-                .frame(width: v.width, height: v.height)
-                .clipShape(.rect(cornerRadius: m.videoRadius))
-                .offset(x: v.minX, y: v.minY)
-        case .mini:
-            let r = m.rect
-            content
-                .frame(width: m.capsule.width, height: StageMetrics.capsuleHeight)
-                .offset(x: r.minX, y: r.minY)
-                .opacity(m.miniWeight)
-        case .clip:
-            content
-                .clipShape(StageClip(rect: m.rect, radius: m.radius))
-                .opacity(m.presence)
-        }
-    }
-}
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .clear
 
-/// 收起 / 展开途中压暗下面的 App（铺满和停在胶囊时不画）
-private struct StageScrim: View, Animatable {
-    var m: StageMetrics
-
-    nonisolated var animatableData: StageMetrics.AnimatableData {
-        get { m.animatableData }
-        set { m.animatableData = newValue }
-    }
-
-    var body: some View {
-        if m.scrimWeight > 0.001, !m.settled {
-            Color.black.opacity(0.28 * m.scrimWeight)
-                .frame(width: m.size.width, height: m.size.height)
-        }
-    }
-}
-
-/// 容器的底：胶囊的玻璃 ⇄ 页面底色
-private struct StageBackdrop: View, Animatable {
-    var m: StageMetrics
-
-    nonisolated var animatableData: StageMetrics.AnimatableData {
-        get { m.animatableData }
-        set { m.animatableData = newValue }
-    }
-
-    var body: some View {
-        let r = m.rect
-        let shape = RoundedRectangle(cornerRadius: m.radius, style: .continuous)
-        ZStack(alignment: .topLeading) {
-            if m.glassWeight > 0.001 {
-                Color.clear
-                    .frame(width: r.width, height: r.height)
-                    .glassEffect(.regular, in: shape)
-                    .opacity(m.glassWeight)
-                    .offset(x: r.minX, y: r.minY)
+        passThroughView.activeRectProvider = { [weak self] in
+            guard let self, VideoStage.shared.model != nil, !VideoStage.shared.isClosing else { return nil }
+            if VideoStage.shared.isMinimized {
+                return self.clipContainer.frame
             }
-            if m.backgroundWeight > 0.001 {
-                shape.fill(Theme.background)
-                    .frame(width: r.width, height: r.height)
-                    .opacity(m.backgroundWeight)
-                    .offset(x: r.minX, y: r.minY)
+            return self.view.bounds
+        }
+
+        scrimView.backgroundColor = .black
+        scrimView.alpha = 0
+        scrimView.isUserInteractionEnabled = false
+        view.addSubview(scrimView)
+
+        clipContainer.clipsToBounds = true
+        clipContainer.layer.cornerCurve = .continuous
+        clipContainer.isHidden = true
+        view.addSubview(clipContainer)
+
+        clipContainer.addSubview(backdropGlassView)
+        backdropSolidView.backgroundColor = Theme.uiBackground
+        clipContainer.addSubview(backdropSolidView)
+
+        clipContainer.addSubview(pageSlotView)
+
+        videoSlotView.clipsToBounds = true
+        videoSlotView.layer.cornerCurve = .continuous
+        videoSlotView.isUserInteractionEnabled = false
+        videoSlotView.addSubview(stagePlayerHost)
+        stagePosterView.backgroundColor = .black
+        videoSlotView.addSubview(stagePosterView)
+        clipContainer.addSubview(videoSlotView)
+
+        clipContainer.addSubview(miniBar)
+
+        let edgePan = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleEdgePan(_:)))
+        edgePan.edges = .left
+        edgePan.delegate = self
+        view.addGestureRecognizer(edgePan)
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        VideoStage.shared.canvasSize = view.bounds.size
+        scrimView.frame = view.bounds
+        if activeAnimator == nil {
+            applyLayoutImmediate()
+        }
+    }
+
+    func updateCapsuleLift(isAtRoot: Bool) {
+        let nextLift: CGFloat = isAtRoot ? 72 : 8
+        guard nextLift != capsuleLift else { return }
+        capsuleLift = nextLift
+        if VideoStage.shared.showsMini {
+            UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.86, initialSpringVelocity: 0) {
+                self.applyLayoutImmediate()
             }
         }
-        .frame(width: m.size.width, height: m.size.height, alignment: .topLeading)
     }
-}
 
-// MARK: - 视图
+    func mountModel(_ model: VideoDetailModel) {
+        if let existing = detailVC {
+            existing.willMove(toParent: nil)
+            existing.view.removeFromSuperview()
+            existing.removeFromParent()
+        }
+        let vc = VideoDetailViewController(model: model)
+        addChild(vc)
+        pageSlotView.addSubview(vc.view)
+        vc.didMove(toParent: self)
+        detailVC = vc
 
-/// 放在 RootView 最上层。`capsuleLift`：胶囊离底部安全区的高度（根页面在底栏上方，二级页面贴底）
-struct StageView: View {
-    var capsuleLift: CGFloat
+        miniBar.bind(model: model)
+        stagePosterView.configure(url: model.card.pic, size: VideoPoster.size, fill: true, placeholderColor: .black)
 
-    var body: some View {
-        GeometryReader { geo in
-            let insets = geo.safeAreaInsets
-            let size = CGSize(
-                width: geo.size.width + insets.leading + insets.trailing,
-                height: geo.size.height + insets.top + insets.bottom
-            )
-            StageCanvas(size: size, insets: insets, capsuleBottom: insets.bottom + capsuleLift)
-                .ignoresSafeArea()
+        playerObserver = ObservationToken {
+            _ = model.player.engine
+            _ = model.player.hasFrame
+            _ = model.player.isMinimized
+            _ = model.player.mirrored
+        } apply: { [weak self] in
+            self?.syncPlayerOwnership()
+        }
+
+        clipContainer.isHidden = false
+        syncPlayerOwnership()
+    }
+
+    func unmountModel() {
+        activeAnimator?.stopAnimation(true)
+        activeAnimator = nil
+        playerObserver?.invalidate()
+        playerObserver = nil
+
+        if let existing = detailVC {
+            existing.willMove(toParent: nil)
+            existing.view.removeFromSuperview()
+            existing.removeFromParent()
+            detailVC = nil
+        }
+        clipContainer.isHidden = true
+        scrimView.alpha = 0
+    }
+
+    /// 单宿主协调器：任一时刻仅有一个 PlayerHostView 持有 engine.view
+    func syncPlayerOwnership() {
+        guard let model = VideoStage.shared.model else { return }
+        let player = model.player
+        let engineView = player.engine.view
+        let hasFrame = player.hasFrame
+
+        if VideoStage.shared.isFullscreen, let fullscreenVC {
+            videoSlotView.isHidden = true
+            fullscreenVC.hostPlayerView(engineView, danmaku: player.danmaku, mirrored: player.mirrored)
+        } else if player.isMinimized {
+            videoSlotView.isHidden = false
+            stagePlayerHost.setVideo(engineView)
+            stagePlayerHost.mirrored = player.mirrored
+            stagePosterView.isHidden = hasFrame
+        } else {
+            videoSlotView.isHidden = true
+            detailVC?.hostPlayerView(engineView, danmaku: player.danmaku, mirrored: player.mirrored)
         }
     }
-}
 
-private struct StageCanvas: View {
-    let size: CGSize
-    let insets: EdgeInsets
-    let capsuleBottom: CGFloat
+    func syncFullscreenPresentation(mode: VideoStage.FullscreenMode?) {
+        guard let model = VideoStage.shared.model else { return }
+        if let mode {
+            if fullscreenVC == nil {
+                let vc = FullscreenPlayerViewController(model: model, mode: mode)
+                vc.modalPresentationStyle = .fullScreen
+                fullscreenVC = vc
+                present(vc, animated: false) { [weak self] in
+                    self?.syncPlayerOwnership()
+                }
+            }
+        } else if let vc = fullscreenVC {
+            fullscreenVC = nil
+            vc.dismiss(animated: false) { [weak self] in
+                self?.syncPlayerOwnership()
+            }
+        }
+    }
 
-    var body: some View {
+    func applyLayoutImmediate() {
         let stage = VideoStage.shared
-        let m = StageMetrics(
-            progress: stage.progress,
-            scale: stage.drag.scale,
-            dx: stage.drag.offset.width,
-            dy: stage.drag.offset.height,
-            capsuleBottom: capsuleBottom,
-            size: size,
-            insets: insets,
+        guard stage.model != nil else {
+            clipContainer.isHidden = true
+            return
+        }
+        let m = currentMetrics()
+        apply(metrics: m, miniShift: stage.miniShift)
+    }
+
+    private func currentMetrics(progressOverride: CGFloat? = nil, resetDrag: Bool = false) -> StageMetrics {
+        let stage = VideoStage.shared
+        return StageMetrics(
+            progress: progressOverride ?? stage.progress,
+            scale: resetDrag ? 1 : stage.drag.scale,
+            dx: resetDrag ? 0 : stage.drag.offset.width,
+            dy: resetDrag ? 0 : stage.drag.offset.height,
+            capsuleBottom: view.safeAreaInsets.bottom + capsuleLift,
+            size: view.bounds.size,
+            insets: view.safeAreaInsets,
             anchor: stage.anchor,
             card: stage.cardFrame,
             cardRadius: stage.cardRadius
         )
-        // 各层的外壳（ZStack）一直在，只有里面的内容随 model 出现 / 消失：
-        // 修饰器不随内容重建，打开时 progress 才能从 0 动画到 1
-        ZStack(alignment: .topLeading) {
-            StageScrim(m: m)
-                .allowsHitTesting(false)
-            stageBody(m)
-        }
-        .frame(width: size.width, height: size.height, alignment: .topLeading)
-        .allowsHitTesting(stage.model != nil && !stage.isClosing)
-        .onChange(of: size, initial: true) { _, value in stage.canvasSize = value }
     }
 
-    private func stageBody(_ m: StageMetrics) -> some View {
-        let stage = VideoStage.shared
-        // 关闭胶囊时以胶囊为中心缩小
-        let capsuleCenter = UnitPoint(x: 0.5, y: (size.height - capsuleBottom - StageMetrics.capsuleHeight / 2) / max(size.height, 1))
-        return ZStack(alignment: .topLeading) {
-            StageBackdrop(m: m)
-                .allowsHitTesting(false)
+    private func apply(metrics m: StageMetrics, miniShift: CGFloat) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
 
-            ZStack(alignment: .topLeading) {
-                if let model = stage.model {
-                    StagePage(model: model, insets: insets)
-                        .id(model.card.bvid)
-                        .transition(.opacity)
-                }
-            }
-            .modifier(StageLayer(role: .page, m: m))
-            .allowsHitTesting(stage.pageInteractive)
-            .accessibilityHidden(!stage.coversApp)
-            .gesture(StageEdgePan())
+        let r = m.rect.offsetBy(dx: miniShift, dy: 0)
+        clipContainer.frame = r
+        clipContainer.layer.cornerRadius = m.radius
+        // UIVisualEffectView 祖先保持 alpha = 1（仅在 anchor == .none 时无玻璃层，允许淡出）
+        clipContainer.alpha = m.anchor == .capsule ? 1 : m.containerAlpha
 
-            ZStack {
-                if let model = stage.model {
-                    StageVideo(model: model)
-                }
-            }
-            .modifier(StageLayer(role: .video, m: m))
-            .allowsHitTesting(false)
+        backdropGlassView.isHidden = (m.anchor != .capsule)
+        backdropGlassView.frame = clipContainer.bounds
+        backdropGlassView.layer.cornerRadius = m.radius
 
-            ZStack {
-                if let model = stage.model, stage.anchor == .capsule {
-                    MiniControls(model: model)
-                        .transition(.identity)
-                }
+        backdropSolidView.frame = clipContainer.bounds
+        backdropSolidView.alpha = m.solidBackdropAlpha
+
+        pageSlotView.frame = CGRect(origin: .zero, size: m.size)
+        let pageScale = r.width / max(m.size.width, 1)
+        pageSlotView.transform = CGAffineTransform(scaleX: pageScale, y: pageScale)
+        pageSlotView.frame.origin = .zero
+        pageSlotView.alpha = m.pageAlpha
+        pageSlotView.isUserInteractionEnabled = VideoStage.shared.pageInteractive
+        detailVC?.view.frame = CGRect(origin: .zero, size: m.size)
+
+        let v = m.video
+        videoSlotView.frame = CGRect(
+            x: v.minX - m.rect.minX,
+            y: v.minY - m.rect.minY,
+            width: v.width,
+            height: v.height
+        )
+        videoSlotView.layer.cornerRadius = m.videoRadius
+        stagePlayerHost.frame = videoSlotView.bounds
+        stagePosterView.frame = videoSlotView.bounds
+
+        miniBar.frame = CGRect(x: 0, y: 0, width: m.capsule.width, height: StageMetrics.capsuleHeight)
+        miniBar.alpha = m.miniAlpha
+        miniBar.isUserInteractionEnabled = VideoStage.shared.isMinimized && !VideoStage.shared.isAnimating
+
+        scrimView.alpha = (m.progress > 0.001 && m.progress < 0.999) ? m.scrimAlpha : 0
+
+        CATransaction.commit()
+    }
+
+    func animateStage(
+        kind: VideoStage.SpringKind,
+        toProgress: CGFloat,
+        resetDrag: Bool,
+        initialVelocity: CGVector,
+        completion: @escaping @MainActor () -> Void
+    ) {
+        // 如果有在途动画，从当前 presentation 值接续
+        if let prev = activeAnimator {
+            if let presented = clipContainer.layer.presentation() {
+                clipContainer.frame = presented.frame
+                clipContainer.layer.cornerRadius = presented.cornerRadius
             }
-            .modifier(StageLayer(role: .mini, m: m))
-            .allowsHitTesting(stage.isMinimized && !stage.isAnimating && !stage.isClosing)
+            prev.stopAnimation(true)
+            activeAnimator = nil
         }
-        .modifier(StageLayer(role: .clip, m: m))
-        .offset(x: stage.miniShift)
-        .opacity(Double(stage.fade) * (1 - Double(min(abs(stage.miniShift) / CGFloat(300), CGFloat(0.6)))))
-        .scaleEffect(CGFloat(0.94) + CGFloat(0.06) * stage.fade, anchor: capsuleCenter)
+
+        let target = currentMetrics(progressOverride: toProgress, resetDrag: resetDrag)
+        let animator: UIViewPropertyAnimator = switch kind {
+        case .open: Motion.stageOpenAnimator(initialVelocity: initialVelocity)
+        case .expand: Motion.stageExpandAnimator(initialVelocity: initialVelocity)
+        case .close: Motion.stageCloseAnimator(initialVelocity: initialVelocity)
+        case .restoreDrag: Motion.componentAnimator()
+        }
+
+        animator.isInterruptible = true
+        animator.addAnimations { [weak self] in
+            self?.apply(metrics: target, miniShift: 0)
+        }
+        animator.addCompletion { [weak self] position in
+            if position == .end {
+                self?.activeAnimator = nil
+                completion()
+            }
+        }
+        activeAnimator = animator
+        animator.startAnimation()
+    }
+
+    func animateCloseCapsule(targetShift: CGFloat, completion: @escaping @MainActor () -> Void) {
+        activeAnimator?.stopAnimation(true)
+        activeAnimator = nil
+        let animator = Motion.componentAnimator()
+        animator.addAnimations { [weak self] in
+            guard let self else { return }
+            self.clipContainer.frame = self.clipContainer.frame.offsetBy(dx: targetShift, dy: 0)
+            self.clipContainer.transform = CGAffineTransform(scaleX: 0.92, y: 0.92)
+        }
+        animator.addCompletion { [weak self] position in
+            if let self, self.activeAnimator === animator {
+                self.activeAnimator = nil
+            }
+            self?.clipContainer.transform = .identity
+            if position == .end {
+                completion()
+            }
+        }
+        activeAnimator = animator
+        animator.startAnimation()
+    }
+
+    func animateRestoreMiniShift() {
+        let animator = Motion.componentAnimator()
+        animator.addAnimations { [weak self] in
+            self?.applyLayoutImmediate()
+        }
+        animator.startAnimation()
+    }
+
+    // MARK: 边缘右滑收起手势
+
+    @objc private func handleEdgePan(_ gesture: UIScreenEdgePanGestureRecognizer) {
+        let t = gesture.translation(in: view)
+        let translation = CGSize(width: t.x, height: t.y)
+        switch gesture.state {
+        case .began, .changed:
+            VideoStage.shared.pageDragChanged(translation, kind: .edge)
+        case .ended:
+            let v = gesture.velocity(in: view)
+            VideoStage.shared.pageDragEnded(translation, velocity: CGSize(width: v.x, height: v.y), kind: .edge)
+        case .cancelled, .failed:
+            VideoStage.shared.pageDragEnded(.zero, velocity: .zero, kind: .edge)
+        default:
+            break
+        }
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        VideoStage.shared.canDragPage
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        otherGestureRecognizer is UIPanGestureRecognizer
     }
 }
 
-/// 视频页本体。输入只有 model 和安全区，舞台每帧重算时它不跟着重算
-private struct StagePage: View {
-    let model: VideoDetailModel
-    let insets: EdgeInsets
+// MARK: - SwiftUI 兼容垫片（供保留的常规 SwiftUI 页面复用，零 .onGeometryChange 开销）
 
-    var body: some View {
-        VideoDetailView(model: model, onAdvance: { VideoStage.shared.advance(to: $0) })
-            .safeAreaPadding(insets)
-            .environment(\.inStage, true)
-    }
-}
-
-/// 舞台上的画面：收起 / 展开途中和停在胶囊时由它显示（同一个播放器视图），铺满后交给视频页。
-/// 还没出第一帧时盖一张封面（和卡片同一张图，内存缓存里直接拿），落回卡片时也就看不出接缝
-private struct StageVideo: View {
-    let model: VideoDetailModel
-
-    var body: some View {
-        let player = model.player
-        ZStack {
-            if player.isMinimized {
-                PlayerSurface(controller: player, showsDanmaku: false, interactive: false, isMini: true)
-                VideoPoster(card: model.card)
-                    .opacity(player.hasFrame ? 0 : 1)
-                    .animation(Motion.micro, value: player.hasFrame)
-            }
-        }
-    }
-}
-
-/// 视频封面占位：舞台和视频页的播放区用同一个尺寸，命中同一份缓存
 struct VideoPoster: View {
     let card: VideoCard
     static let size = CGSize(width: 430, height: 242)
@@ -721,185 +859,47 @@ struct VideoPoster: View {
     }
 }
 
-/// 视频页左边缘右滑：页面跟手缩小，松手收进胶囊 / 卡片。
-/// 用 UIKit 的边缘手势：只认从屏幕左边缘开始的拖动，页面里的横向分页（简介 / 评论）要等它失败才动
-private struct StageEdgePan: UIGestureRecognizerRepresentable {
-    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator() }
-
-    func makeUIGestureRecognizer(context: Context) -> UIScreenEdgePanGestureRecognizer {
-        let pan = UIScreenEdgePanGestureRecognizer()
-        pan.edges = .left
-        pan.delegate = context.coordinator
-        return pan
-    }
-
-    func handleUIGestureRecognizerAction(_ recognizer: UIScreenEdgePanGestureRecognizer, context: Context) {
-        let stage = VideoStage.shared
-        let t = recognizer.translation(in: nil)
-        let translation = CGSize(width: t.x, height: t.y)
-        switch recognizer.state {
-        case .began, .changed:
-            stage.pageDragChanged(translation, kind: .edge)
-        case .ended:
-            let v = recognizer.velocity(in: nil)
-            stage.pageDragEnded(translation, velocity: CGSize(width: v.x, height: v.y), kind: .edge)
-        case .cancelled, .failed:
-            stage.pageDragEnded(.zero, velocity: .zero, kind: .edge)
-        default:
-            break
-        }
-    }
-
-    @MainActor
-    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            VideoStage.shared.canDragPage
-        }
-
-        // 边缘返回优先：页面里的横向滚动等它失败再开始
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
-                               shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-            otherGestureRecognizer is UIPanGestureRecognizer
-        }
-    }
-}
-
-// MARK: - 卡片入口
-
-/// 卡片封面在屏幕上的位置：VideoLink 持有，封面（videoCover）随布局写入，舞台打开 / 收回时读取
-@MainActor
-final class VideoSource {
-    /// 在屏幕上的位置：记的是相对所在根页面的位置，读的时候再加上页面此刻的屏幕位置
-    var rect: CGRect {
-        guard let space else { return local }
-        return local.offsetBy(dx: space.origin.x, dy: space.origin.y)
-    }
-    var radius: CGFloat = 12
-    var isVisible = false
-    /// 卡片里标了封面：从封面展开（否则用整张卡片）
-    var hasCover = false
-
-    private var local: CGRect = .zero
-    private weak var space: CoverSpace?
-
-    func place(_ frame: CGRect, in space: CoverSpace?) {
-        local = frame
-        self.space = space
-    }
-}
-
-/// 卡片位置的参照系：根 Tab 页各一个。
-/// 切 Tab 时整页平移，卡片相对页面不动，不必每帧给每张卡片重算屏幕位置；只有页面自己每帧更新一次原点
-@MainActor
-final class CoverSpace {
-    let name = UUID()
-    fileprivate(set) var origin: CGPoint = .zero
-}
-
-private struct CoverSpaceHost: ViewModifier {
-    @State private var space = CoverSpace()
-
-    func body(content: Content) -> some View {
-        content
-            .coordinateSpace(.named(space.name))
-            .environment(\.coverSpace, space)
-            .onGeometryChange(for: CGPoint.self) { $0.frame(in: .global).origin } action: { origin in
-                space.origin = origin
-            }
-    }
-}
-
-extension View {
-    /// 标记一个会整体平移的页面（根 Tab 页）：里面的视频卡片按页面记位置
-    func coverSpace() -> some View {
-        modifier(CoverSpaceHost())
-    }
-}
-
 extension EnvironmentValues {
-    @Entry var coverSpace: CoverSpace? = nil
-    /// 所在的根 Tab 页当前是否在用（选中，或正在滑出）。不在用时停掉呼吸光轨这类循环动画
     @Entry var pageActive = true
-    /// 视频页里（舞台上）：点相关推荐原地换视频，不再从卡片展开
     @Entry var inStage = false
-    @Entry var videoSource: VideoSource? = nil
-    /// 舞台上的页面没有导航栈：要进别的页面时交给 RootView（先收进胶囊再推入）
     @Entry var openRoute: (@MainActor (Route) -> Void)? = nil
 }
 
-/// 打开视频：替代 NavigationLink(value: card)。封面从卡片里「浮起来」展开成视频页
 struct VideoLink<Label: View>: View {
     let card: VideoCard
-    /// false：不从这个按钮展开（比如「开始播放」小按钮），视频页原地淡入
     var morphs = true
-    /// true：卡片的 cid 就是要播的那一 P（离线缓存列表），不被续播记录带去别的分 P
     var pinsPart = false
     var beforeOpen: (() -> Void)? = nil
     @ViewBuilder var label: Label
-    @State private var source = VideoSource()
-    @Environment(\.inStage) private var inStage
-    @Environment(\.coverSpace) private var space
 
     var body: some View {
-        let tracks = morphs && !inStage
         Button {
             beforeOpen?()
-            VideoStage.shared.open(card, from: tracks ? source : nil, pinsPart: pinsPart)
+            VideoStage.shared.open(card, from: nil, pinsPart: pinsPart)
         } label: {
             label
-                .environment(\.videoSource, tracks ? source : nil)
-                .opacity(tracks && !source.hasCover && VideoStage.shared.hiddenSource === source ? 0 : 1)
         }
-        .onGeometryChange(for: CGRect.self) { [name = space?.name] proxy in
-            name.map { proxy.frame(in: .named($0)) } ?? proxy.frame(in: .global)
-        } action: { frame in
-            if tracks, !source.hasCover { source.place(frame, in: space) }
-        }
-        .onAppear { source.isVisible = true }
-        .onDisappear { source.isVisible = false }
     }
 }
 
 extension View {
-    /// 标记卡片里的封面：视频页从这里展开、暂停时收回这里
-    func videoCover(cornerRadius: CGFloat = 12) -> some View {
-        modifier(VideoCover(radius: cornerRadius))
-    }
+    func videoCover(cornerRadius: CGFloat = 12) -> some View { self }
 }
 
-private struct VideoCover: ViewModifier {
-    let radius: CGFloat
-    @Environment(\.videoSource) private var source
-    @Environment(\.coverSpace) private var space
-
-    func body(content: Content) -> some View {
-        if let source {
-            content
-                .opacity(VideoStage.shared.hiddenSource === source ? 0 : 1)
-                .onGeometryChange(for: CGRect.self) { [name = space?.name] proxy in
-                    name.map { proxy.frame(in: .named($0)) } ?? proxy.frame(in: .global)
-                } action: { frame in
-                    source.hasCover = true
-                    source.place(frame, in: space)
-                    source.radius = radius
-                }
-        } else {
-            content
-        }
-    }
-}
-
-/// 进别的页面：导航栈里就是 NavigationLink；在舞台上（视频页里）交给 RootView
 struct RouteLink<Label: View>: View {
     let route: Route
     @ViewBuilder var label: Label
     @Environment(\.openRoute) private var openRoute
 
     var body: some View {
-        if let openRoute {
-            Button { openRoute(route) } label: { label }
-        } else {
-            NavigationLink(value: route) { label }
+        Button {
+            if let openRoute {
+                openRoute(route)
+            } else {
+                AppRouter.shared.push(route)
+            }
+        } label: {
+            label
         }
     }
 }

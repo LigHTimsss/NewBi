@@ -1,113 +1,164 @@
 import SwiftUI
+import UIKit
 
-/// 迷你胶囊里的内容：标题 / 进度 + 播放暂停、快进 10 秒、关闭；底部一条强调色进度线。
-/// 外形（玻璃）、小画面都由舞台画（VideoStage）：展开时胶囊本身变成视频页，画面从左边的小窗移到页面顶部。
-/// 这里只留出小画面的位置。点它展开；上滑跟手展开，左右滑关闭
-struct MiniControls: View {
-    let model: VideoDetailModel
-    @Environment(\.accent) private var accent
+/// 纯 UIKit 迷你播放胶囊控制条（与视频舞台共享小窗画面，支持上滑展开、左右滑关闭）
+@MainActor
+final class MiniPlayerBar: UIView {
+    private let titleLabel = UILabel()
+    private let timeLabel = UILabel()
+    private let playButton = UIButton(type: .system)
+    private let forwardButton = UIButton(type: .system)
+    private let closeButton = UIButton(type: .system)
+    private let progressTrack = UIView()
+    private let progressFill = UIView()
 
-    private var player: PlayerController { model.player }
+    private weak var model: VideoDetailModel?
+    private var observer: ObservationToken?
 
-    var body: some View {
-        HStack(spacing: 10) {
-            Button { VideoStage.shared.expand() } label: {
-                HStack(spacing: 10) {
-                    // 小画面由舞台画在这里（同一个播放器视图）
-                    Color.clear.frame(width: 64, height: 36)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(model.detail?.title ?? model.offline?.title ?? model.card.title)
-                            .font(.system(size: 14, weight: .semibold))
-                            .lineLimit(1)
-                        MiniTime(player: player)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .contentShape(.rect)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("回到视频：\(model.card.title)")
+    override init(frame: CGRect = .zero) {
+        super.init(frame: frame)
+        backgroundColor = .clear
 
-            Button { player.togglePlay() } label: {
-                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 18))
-                    .contentTransition(.symbolEffect(.replace))
-                    .frame(width: 40, height: 44)
-                    .contentShape(.rect)
-            }
-            .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
+        titleLabel.font = .systemFont(ofSize: 14, weight: .semibold)
+        titleLabel.textColor = .label
+        titleLabel.lineBreakMode = .byTruncatingTail
+        addSubview(titleLabel)
 
-            Button { player.seek(seconds: player.currentTime + 10) } label: {
-                Image(systemName: "goforward.10")
-                    .font(.system(size: 18))
-                    .frame(width: 40, height: 44)
-                    .contentShape(.rect)
-            }
-            .accessibilityLabel("前进 10 秒")
+        timeLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        timeLabel.textColor = Theme.uiSecondaryText
+        addSubview(timeLabel)
 
-            Button { VideoStage.shared.close() } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Theme.secondaryText)
-                    .frame(width: 30, height: 44)
-                    .contentShape(.rect)
-            }
-            .accessibilityLabel("关闭小窗")
+        playButton.tintColor = .label
+        playButton.addTarget(self, action: #selector(togglePlay), for: .touchUpInside)
+        addSubview(playButton)
+
+        let fwdConfig = UIImage.SymbolConfiguration(pointSize: 17, weight: .medium)
+        forwardButton.setImage(UIImage(systemName: "goforward.10", withConfiguration: fwdConfig), for: .normal)
+        forwardButton.tintColor = .label
+        forwardButton.accessibilityLabel = "前进 10 秒"
+        forwardButton.addTarget(self, action: #selector(seekForward), for: .touchUpInside)
+        addSubview(forwardButton)
+
+        let closeConfig = UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+        closeButton.setImage(UIImage(systemName: "xmark", withConfiguration: closeConfig), for: .normal)
+        closeButton.tintColor = Theme.uiSecondaryText
+        closeButton.accessibilityLabel = "关闭小窗"
+        closeButton.addTarget(self, action: #selector(closeMini), for: .touchUpInside)
+        addSubview(closeButton)
+
+        progressTrack.backgroundColor = .clear
+        progressTrack.isUserInteractionEnabled = false
+        addSubview(progressTrack)
+
+        progressFill.backgroundColor = Theme.currentUIAccent
+        progressFill.layer.cornerRadius = 1
+        progressTrack.addSubview(progressFill)
+
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        addGestureRecognizer(tap)
+
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+        addGestureRecognizer(pan)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func bind(model: VideoDetailModel) {
+        self.model = model
+        observer?.invalidate()
+        observer = ObservationToken {
+            _ = model.detail?.title
+            _ = model.offline?.title
+            _ = model.player.isPlaying
+            _ = model.player.currentTime
+            _ = model.player.duration
+        } apply: { [weak self] in
+            self?.refresh()
         }
-        .buttonStyle(PressableStyle())
-        .foregroundStyle(.primary)
-        .padding(.leading, 8)
-        .padding(.trailing, 6)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .overlay(alignment: .bottom) { MiniProgress(player: player, color: accent) }
-        .contentShape(.capsule)
-        // 与按钮并存：上滑展开（跟手），左右滑关闭
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 10, coordinateSpace: .global)
-                .onChanged { VideoStage.shared.miniDragChanged($0.translation) }
-                .onEnded { VideoStage.shared.miniDragEnded($0.translation, velocity: $0.velocity) }
-        )
-        .sensoryFeedback(.impact(weight: .light), trigger: player.isPlaying)
-        .accessibilityElement(children: .contain)
-        .accessibilityAction(named: "关闭小窗") { VideoStage.shared.close() }
-        .accessibilityAction(named: "展开") { VideoStage.shared.expand() }
+        refresh()
+    }
+
+    private func refresh() {
+        guard let model else { return }
+        let player = model.player
+        titleLabel.text = model.detail?.title ?? model.offline?.title ?? model.card.title
+        timeLabel.text = "\(Int(player.currentTime).durationText) / \(Int(player.duration).durationText)"
+
+        let playConfig = UIImage.SymbolConfiguration(pointSize: 17, weight: .medium)
+        let icon = player.isPlaying ? "pause.fill" : "play.fill"
+        playButton.setImage(UIImage(systemName: icon, withConfiguration: playConfig), for: .normal)
+        playButton.accessibilityLabel = player.isPlaying ? "暂停" : "播放"
+
+        progressFill.backgroundColor = Theme.currentUIAccent
+        updateProgressFrame()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let b = bounds
+        let closeW: CGFloat = 34
+        let btnW: CGFloat = 38
+        closeButton.frame = CGRect(x: b.width - 6 - closeW, y: 0, width: closeW, height: b.height)
+        forwardButton.frame = CGRect(x: closeButton.frame.minX - btnW, y: 0, width: btnW, height: b.height)
+        playButton.frame = CGRect(x: forwardButton.frame.minX - btnW, y: 0, width: btnW, height: b.height)
+
+        let textX: CGFloat = 84 // 10pt margin + 64pt video thumb + 10pt gap
+        let textW = max(0, playButton.frame.minX - textX - 6)
+        titleLabel.frame = CGRect(x: textX, y: 10, width: textW, height: 18)
+        timeLabel.frame = CGRect(x: textX, y: 30, width: textW, height: 15)
+
+        progressTrack.frame = CGRect(x: 22, y: b.height - 2, width: max(0, b.width - 44), height: 2)
+        updateProgressFrame()
+    }
+
+    private func updateProgressFrame() {
+        guard let player = model?.player else { return }
+        let fraction = player.duration > 0 ? CGFloat(min(max(player.currentTime / player.duration, 0), 1)) : 0
+        progressFill.frame = CGRect(x: 0, y: 0, width: progressTrack.bounds.width * fraction, height: 2)
+    }
+
+    @objc private func togglePlay() {
+        model?.player.togglePlay()
+    }
+
+    @objc private func seekForward() {
+        guard let player = model?.player else { return }
+        player.seek(seconds: player.currentTime + 10)
+    }
+
+    @objc private func closeMini() {
+        VideoStage.shared.close()
+    }
+
+    @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
+        let loc = gesture.location(in: self)
+        if loc.x < playButton.frame.minX {
+            VideoStage.shared.expand()
+        }
+    }
+
+    @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
+        let t = gesture.translation(in: window)
+        let translation = CGSize(width: t.x, height: t.y)
+        switch gesture.state {
+        case .began, .changed:
+            VideoStage.shared.miniDragChanged(translation)
+        case .ended:
+            let v = gesture.velocity(in: window)
+            VideoStage.shared.miniDragEnded(translation, velocity: CGSize(width: v.x, height: v.y))
+        case .cancelled, .failed:
+            VideoStage.shared.miniDragEnded(.zero, velocity: .zero)
+        default:
+            break
+        }
     }
 }
 
 extension View {
-    /// 有迷你胶囊时，页面底部让出它的高度（滚动内容不会被挡住）
+    /// SwiftUI 常规页保留的兼容修饰器（UIKit 托管容器已自动加 additionalSafeAreaInsets）
     func miniPlayerInset(_ height: CGFloat = 68) -> some View {
-        safeAreaPadding(.bottom, VideoStage.shared.showsMini ? height : 0)
-    }
-}
-
-/// 单独的子视图读取进度，4 Hz 刷新不带动整条重算
-private struct MiniTime: View {
-    let player: PlayerController
-
-    var body: some View {
-        Text("\(Int(player.currentTime).durationText) / \(Int(player.duration).durationText)")
-            .font(.system(size: 12))
-            .monospacedDigit()
-            .foregroundStyle(Theme.secondaryText)
-            .contentTransition(.numericText())
-    }
-}
-
-private struct MiniProgress: View {
-    let player: PlayerController
-    let color: Color
-
-    var body: some View {
-        GeometryReader { geo in
-            let fraction: CGFloat = player.duration > 0 ? CGFloat(min(player.currentTime / player.duration, 1)) : 0
-            Capsule()
-                .fill(color)
-                .frame(width: geo.size.width * fraction, height: 2)
-                .shadow(color: color.opacity(0.6), radius: 3)
-        }
-        .frame(height: 2)
-        .padding(.horizontal, 22)
-        .allowsHitTesting(false)
+        self
     }
 }

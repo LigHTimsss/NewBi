@@ -60,7 +60,7 @@ struct MineView: View {
         if let user = session.user, user.isLogin {
             // 点头像、名字这一整块进入自己的空间
             if let mid = user.mid {
-                NavigationLink(value: Route.space(mid: mid)) { profile(user, linked: true) }
+                RouteLink(route: Route.space(mid: mid)) { profile(user, linked: true) }
                     .buttonStyle(PressableStyle())
                     .foregroundStyle(.primary)
                     .padding(.top, 8)
@@ -145,7 +145,7 @@ struct MineView: View {
     }
 
     private func stat(_ value: Int?, _ title: String, route: Route) -> some View {
-        NavigationLink(value: route) {
+        RouteLink(route: route) {
             VStack(spacing: 2) {
                 // 不挂数字滚动效果：数据刷新本来就不带动画，这个效果从没显示过；
                 // 挂着时低电量模式下切到「我的」整页平移会明显掉帧（真机逐项排查确认）
@@ -185,7 +185,7 @@ struct MineView: View {
         .contentShape(.rect)
 
         if let route {
-            NavigationLink(value: route) { label }.buttonStyle(PressableStyle())
+            RouteLink(route: route) { label }.buttonStyle(PressableStyle())
         } else {
             // 离线缓存、稍后再看：后续版本
             Button {} label: { label }.buttonStyle(PressableStyle())
@@ -194,7 +194,7 @@ struct MineView: View {
 
     private var moreRows: some View {
         VStack(spacing: 0) {
-            NavigationLink(value: Route.settings) {
+            RouteLink(route: Route.settings) {
                 HStack(spacing: 12) {
                     Image(systemName: "gearshape")
                         .font(.system(size: 18))

@@ -42,7 +42,7 @@ struct StorageView: View {
                 }
 
                 group {
-                    NavigationLink(value: Route.downloads) {
+                    RouteLink(route: Route.downloads) {
                         HStack {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("离线缓存").font(.system(size: 16))
