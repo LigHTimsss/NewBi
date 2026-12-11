@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 迷你胶囊里的内容：标题 / 进度 + 播放暂停、快进 10 秒、关闭；底部一条强调色进度线。
 /// 外形（玻璃）、小画面都由舞台画（VideoStage）：展开时胶囊本身变成视频页，画面从左边的小窗移到页面顶部。
@@ -61,16 +62,55 @@ struct MiniControls: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay(alignment: .bottom) { MiniProgress(player: player, color: accent) }
         .contentShape(.capsule)
-        // 与按钮并存：上滑展开（跟手），左右滑关闭
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 10, coordinateSpace: .global)
-                .onChanged { VideoStage.shared.miniDragChanged($0.translation) }
-                .onEnded { VideoStage.shared.miniDragEnded($0.translation, velocity: $0.velocity) }
-        )
+        .highPriorityGesture(MiniCapsulePan())
         .sensoryFeedback(.impact(weight: .light), trigger: player.isPlaying)
         .accessibilityElement(children: .contain)
         .accessibilityAction(named: "关闭小窗") { VideoStage.shared.close() }
         .accessibilityAction(named: "展开") { VideoStage.shared.expand() }
+    }
+}
+
+private struct MiniCapsulePan: UIGestureRecognizerRepresentable {
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator() }
+
+    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+        let pan = UIPanGestureRecognizer()
+        pan.maximumNumberOfTouches = 1
+        pan.cancelsTouchesInView = true
+        pan.delaysTouchesBegan = false
+        pan.delegate = context.coordinator
+        return pan
+    }
+
+    func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
+        let stage = VideoStage.shared
+        let window = recognizer.view?.window
+        let offset = recognizer.translation(in: window)
+        let translation = CGSize(width: offset.x, height: offset.y)
+        switch recognizer.state {
+        case .began, .changed:
+            stage.miniDragChanged(translation)
+        case .ended:
+            let velocity = recognizer.velocity(in: window)
+            stage.miniDragEnded(translation, velocity: CGSize(width: velocity.x, height: velocity.y))
+        case .cancelled, .failed:
+            stage.miniDragCancelled()
+        default:
+            break
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            VideoStage.shared.canDragMini
+        }
+
+        // 轻点时 pan 自然失败；一旦开始拖动，按钮的点击手势就不能再提交。
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            otherGestureRecognizer is UITapGestureRecognizer
+        }
     }
 }
 

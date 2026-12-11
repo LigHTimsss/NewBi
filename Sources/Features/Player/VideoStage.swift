@@ -310,9 +310,11 @@ final class VideoStage {
         }
     }
 
+    var canDragMini: Bool { isMinimized && !isAnimating && !isClosing }
+
     /// 胶囊：上滑跟手展开，左右滑关闭
     func miniDragChanged(_ translation: CGSize) {
-        guard isMinimized, !isAnimating else { return }
+        guard canDragMini else { return }
         if miniAxis == nil {
             guard max(abs(translation.width), abs(translation.height)) > 10 else { return }
             miniAxis = abs(translation.width) > abs(translation.height) ? .horizontal : .vertical
@@ -325,7 +327,7 @@ final class VideoStage {
     }
 
     func miniDragEnded(_ translation: CGSize, velocity: CGSize) {
-        guard isMinimized, !isAnimating, !isClosing, let axis = miniAxis else { return }
+        guard canDragMini, let axis = miniAxis else { return }
         miniAxis = nil
         if axis == .horizontal {
             if abs(miniShift) > 110 || abs(velocity.width) > 800 {
@@ -338,6 +340,16 @@ final class VideoStage {
         } else {
             animate(Motion.component) { progress = 0 } done: {}
         }
+    }
+
+    /// 系统打断拖动时总是收回胶囊，即使已经越过松手提交的阈值。
+    func miniDragCancelled() {
+        guard canDragMini, miniAxis != nil else { return }
+        miniAxis = nil
+        animate(Motion.component) {
+            progress = 0
+            miniShift = 0
+        } done: {}
     }
 
     // MARK: 其它
