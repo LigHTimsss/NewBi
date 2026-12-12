@@ -9,7 +9,7 @@ import UIKit
 /// - `progress` 1 = 铺满的视频页，0 = 收在锚点（卡片封面 / 胶囊）；
 /// - 容器的矩形、圆角、背景（页面底色 ⇄ 玻璃）、页面内容和胶囊内容的透明度都是它的函数；
 /// - 画面是同一个播放器视图，从页面顶部的播放区连续移动到胶囊左边的小画面，不重建、不黑屏；
-/// - 侧滑 / 下拉时页面跟手缩小，松手后从手指的位置接着收进胶囊或卡片。
+/// - 从左边缘右滑时页面跟手缩小，松手后从手指的位置接着收进胶囊或卡片。
 @MainActor
 @Observable
 final class VideoStage {
@@ -32,20 +32,18 @@ final class VideoStage {
         static let zero = Drag()
     }
 
-    enum DragKind: Equatable { case edge, down }
-
     /// 只跟踪尚未提交的页面交互。松手确认收起后，失活事件不能撤销它。
     enum PageDrag: Equatable {
-        case idle, dragging(DragKind), returning
+        case idle, dragging, returning
 
-        mutating func begin(_ kind: DragKind) -> Bool {
-            if case .dragging = self { return false }
-            self = .dragging(kind)
+        mutating func begin() -> Bool {
+            guard self != .dragging else { return false }
+            self = .dragging
             return true
         }
 
-        mutating func finish(_ kind: DragKind, commit: Bool) -> Bool {
-            guard self == .dragging(kind) else { return false }
+        mutating func finish(commit: Bool) -> Bool {
+            guard self == .dragging else { return false }
             self = commit ? .idle : .returning
             return true
         }
@@ -287,33 +285,22 @@ final class VideoStage {
     var canDragPage: Bool { sceneActive && model != nil && !isMinimized && !isAnimating && !isClosing && !isFullscreen }
 
     /// 只允许真正的起手事件开启交互，失活后迟到的 changed 不能重启已取消的拖动。
-    func pageDragBegan(kind: DragKind) {
-        guard canDragPage, pageDrag.begin(kind) else { return }
+    func pageDragBegan() {
+        guard canDragPage, pageDrag.begin() else { return }
         generation += 1 // 打断还在回弹的上一次
     }
 
-    /// 左边缘右滑 / 在画面上下拉：页面跟手缩小
-    func pageDragChanged(_ translation: CGSize, kind: DragKind) {
-        guard pageDrag == .dragging(kind) else { return }
+    /// 从左边缘右滑时页面跟手缩小。
+    func pageDragChanged(_ translation: CGSize) {
+        guard pageDrag == .dragging else { return }
         // 跟手时画面留在页面里，松手确认收起时才交给舞台。
-        let size = canvasSize
-        switch kind {
-        case .edge:
-            let f = min(max(translation.width / size.width, 0), 1)
-            drag = Drag(scale: 1 - 0.3 * f, offset: CGSize(width: max(translation.width, 0) * 0.55, height: translation.height * 0.25))
-        case .down:
-            let f = min(max(translation.height / size.height, 0), 1)
-            drag = Drag(scale: 1 - 0.45 * f, offset: CGSize(width: translation.width * 0.45, height: max(translation.height, 0) * 0.6))
-        }
+        let f = min(max(translation.width / max(canvasSize.width, 1), 0), 1)
+        drag = Drag(scale: 1 - 0.3 * f, offset: CGSize(width: max(translation.width, 0) * 0.55, height: translation.height * 0.25))
     }
 
-    func pageDragEnded(_ translation: CGSize, velocity: CGSize, kind: DragKind) {
-        let commit = switch kind {
-        case .edge: (translation.width > canvasSize.width * 0.2 || velocity.width > 600) && velocity.width > -200
-        case .down: (translation.height > 100 || velocity.height > 700) && velocity.height > -200
-        }
-        let shouldCollapse = commit && canDragPage
-        guard pageDrag.finish(kind, commit: shouldCollapse) else { return }
+    func pageDragEnded(distanceX: CGFloat, velocityX: CGFloat) {
+        let shouldCollapse = canDragPage && (distanceX > canvasSize.width * 0.2 || velocityX > 600) && velocityX > -200
+        guard pageDrag.finish(commit: shouldCollapse) else { return }
         if shouldCollapse {
             collapse()
         } else {
@@ -321,9 +308,9 @@ final class VideoStage {
         }
     }
 
-    /// 系统打断永远回弹，不用零位移模拟用户松手，也不取消另一种手势。
-    func pageDragCancelled(kind: DragKind) {
-        guard pageDrag.finish(kind, commit: false) else { return }
+    /// 系统打断永远回弹，不用零位移模拟用户松手。
+    func pageDragCancelled() {
+        guard pageDrag.finish(commit: false) else { return }
         bounceBack()
     }
 
@@ -795,15 +782,15 @@ private struct StageEdgePan: UIGestureRecognizerRepresentable {
         let translation = CGSize(width: t.x, height: t.y)
         switch recognizer.state {
         case .began:
-            stage.pageDragBegan(kind: .edge)
+            stage.pageDragBegan()
             fallthrough
         case .changed:
-            stage.pageDragChanged(translation, kind: .edge)
+            stage.pageDragChanged(translation)
         case .ended:
             let v = recognizer.velocity(in: nil)
-            stage.pageDragEnded(translation, velocity: CGSize(width: v.x, height: v.y), kind: .edge)
+            stage.pageDragEnded(distanceX: t.x, velocityX: v.x)
         case .cancelled, .failed:
-            stage.pageDragCancelled(kind: .edge)
+            stage.pageDragCancelled()
         default:
             break
         }

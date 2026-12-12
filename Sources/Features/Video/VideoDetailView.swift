@@ -323,10 +323,6 @@ struct VideoDetailView: View {
     private var isFullscreen: Bool { VideoStage.shared.isFullscreen }
     @State private var lastDeviceOrientation: UIDeviceOrientation = .unknown
     @State private var locked = false
-    /// 在画面上下拉收起：只认从画面里（进度条以上）开始的竖向拖动
-    @State private var pulling: Bool?
-    @GestureState private var playerDragActive = false
-    @State private var playerBox = FrameBox()
     /// 全屏里点收藏：收藏夹面板挂在这一层（简介区在全屏时是收起的）
     @State private var showFavorite = false
     @Environment(SessionStore.self) private var session
@@ -405,7 +401,6 @@ struct VideoDetailView: View {
             followDeviceOrientation()
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { pulling = nil }
             if phase == .active { lastDeviceOrientation = UIDevice.current.orientation }
             guard phase == .background else { return }
             model.flushProgress()
@@ -469,36 +464,6 @@ struct VideoDetailView: View {
             }
         }
         .background(Color.black.ignoresSafeArea(edges: isFullscreen ? .all : .top).opacity(model.player.isMinimized ? 0 : 1))
-        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { playerBox.maxY = $0 }
-        // 在画面上往下拉：页面跟手缩小，松手收进胶囊 / 卡片（同 iOS 的下拉关闭）。
-        // 用整屏坐标：拖动中页面在缩小，局部坐标会跟着变
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 14, coordinateSpace: .global)
-                .updating($playerDragActive) { _, active, _ in active = true }
-                .onChanged { value in
-                    guard scenePhase == .active else { return }
-                    if pulling == nil {
-                        let t = value.translation
-                        // 进度条那一条不算（那里左右拖是调进度）
-                        pulling = value.startLocation.y < playerBox.maxY - 50 && t.height > abs(t.width)
-                        if pulling == true { VideoStage.shared.pageDragBegan(kind: .down) }
-                    }
-                    if pulling == true { VideoStage.shared.pageDragChanged(value.translation, kind: .down) }
-                }
-                .onEnded { value in
-                    if pulling == true {
-                        VideoStage.shared.pageDragEnded(value.translation, velocity: value.velocity, kind: .down)
-                    }
-                    pulling = nil
-                },
-            including: isFullscreen ? .subviews : .all
-        )
-        .onChange(of: playerDragActive) { _, active in
-            // SwiftUI 取消拖动时不会调用 onEnded，但会复位 GestureState。
-            guard !active else { return }
-            if pulling == true { VideoStage.shared.pageDragCancelled(kind: .down) }
-            pulling = nil
-        }
     }
 
     /// 在连播队列里时：播完弹出「即将播放」，3 秒后换到下一个
@@ -676,8 +641,7 @@ private struct CompactOverlay: View {
         .onAppear { scheduleHide() }
     }
 
-    /// 横向拖动调进度（满宽 ≈ 90 秒，短视频按时长缩放）。第一下就分方向：竖向留给下拉收起，
-    /// 从左边缘开始的留给侧滑返回
+    /// 横向拖动调进度（满宽 ≈ 90 秒，短视频按时长缩放）。忽略竖向拖动，左边缘留给侧滑返回。
     private var seekGesture: some Gesture {
         DragGesture(minimumDistance: 14)
             .onChanged { value in
@@ -1351,9 +1315,4 @@ struct VideoRow: View {
         }
         .frame(height: 84)
     }
-}
-
-/// 只在手势开始时读一次的位置，不触发重绘
-final class FrameBox {
-    var maxY: CGFloat = .infinity
 }
