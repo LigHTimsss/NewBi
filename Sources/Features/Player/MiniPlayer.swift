@@ -62,7 +62,7 @@ struct MiniControls: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay(alignment: .bottom) { MiniProgress(player: player, color: accent) }
         .contentShape(.capsule)
-        .highPriorityGesture(MiniCapsulePan())
+        .gesture(MiniCapsulePan())
         .sensoryFeedback(.impact(weight: .light), trigger: player.isPlaying)
         .accessibilityElement(children: .contain)
         .accessibilityAction(named: "关闭小窗") { VideoStage.shared.close() }
